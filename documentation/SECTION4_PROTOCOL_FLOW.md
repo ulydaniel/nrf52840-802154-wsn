@@ -218,7 +218,7 @@ Implemented in `parent_candidate_better()`.
 
 - Accept DATA whose `destination_id == local_address`  
 - Copy packet; set `destination_id` / MAC to **this node's parent**  
-- Preserve original `source_id`, `sequence`, and `value` so the root attributes the sample correctly  
+- Preserve original `source_id`, `sequence`, `value`, and `parent_id` (originator's tree parent) so the root attributes the sample correctly  
 
 ### Root collection
 
@@ -232,6 +232,7 @@ Implemented in `parent_candidate_better()`.
 ```text
 Child 1:2  --DATA dest=1:1-->  Parent 1:1  --DATA dest=1:254-->  Root 1:254
            source stays 1:2                 source stays 1:2
+           parent_id=1:1                    parent_id stays 1:1
 ```
 
 (Requires a second joining node that selected `1:1` as parent. Direct child→root hops work with one joiner.)

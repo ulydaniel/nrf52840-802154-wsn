@@ -103,7 +103,7 @@ Save screenshots or copy RTT text into your test-results deliverable.
 | 5 | Duplicate request → no 2nd address | 1 root + 1 joiner | Often paired with Test 4 |
 | 6 | No root → keep probing | 1 joiner only | Leave root off |
 | 7 | Invalid signature / version | Any RX path | Inject bad frame or use sim + short HW note |
-| 8 | Data forwarding via parent | 1 root + ≥2 joiners | Place child so parent ≠ root |
+| 8 | Data forwarding via parent | 1 root + ≥2 joiners | `TEST8_FORCE_NON_ROOT_PARENT` on child (or RF shield) |
 
 ---
 
@@ -249,25 +249,39 @@ That path is useful for Test 6-style “no answer” behavior, but Test 4 specif
 
 **Goal:** Retransmitting `JOIN_REQUEST` (same nonce) must **not** allocate a new address; root retransmits the original `JOIN_RESPONSE`.
 
-**Best paired with Test 4**
+Join completes in milliseconds on a good RF link, so the hardware-loss method in Test 4 is hard to time. Prefer the compile-time hook below.
 
-1. Run Test 4 so the joiner retransmits while the root already allocated a pending row (root heard the first request, joiner never got the response — or ACK was delayed).
-2. On root RTT look for:
+**Recommended: `TEST5_DROP_FIRST_JOIN_RESPONSE` (two boards)**
 
-   ```text
-   Allocated pending 1:1 ... nonce=N ...
-   ...
-   Duplicate JOIN_REQUEST nonce=N; retransmit 1:1
-   JOIN_RESPONSE TX ... assigned=1:1 ...
+1. In `src/main.c`, set on the **root** build only:
+
+   ```c
+   #define NODE_ROLE                      ROLE_ROOT
+   #define TEST5_DROP_FIRST_JOIN_RESPONSE 1
    ```
 
-3. Confirm the address table did **not** grow to a second pending/active row for that nonce (only one `Allocated pending` for that join; duplicate line says **retransmit**, not a new allocation).
+2. Flash Board R with that image. Flash Board A as a normal joiner (`ROLE_JOINING`, keep `TEST5_DROP_FIRST_JOIN_RESPONSE` **0** — the flag is ignored on joiners anyway).
+3. Power root first; attach RTT on root.
+4. Power or **reset the joining board** once. No need to yank power mid-exchange.
+5. Timeline (~5 s after the first `JOIN_REQUEST`):
 
-**Alternate procedure (ACK loss)**
+   | Side | What you should see |
+   |------|---------------------|
+   | Root | `Allocated pending 1:1 ... nonce=N` then `TEST5: suppressed first JOIN_RESPONSE ...` |
+   | Joiner | `JOIN_REQUEST TX` → later `JOIN_RESPONSE timeout; retransmitting JOIN_REQUEST (1/3)` with same nonce |
+   | Root | `Duplicate JOIN_REQUEST nonce=N; retransmit 1:1` then `JOIN_RESPONSE TX ... assigned=1:1` |
+   | Joiner | `JOIN_RESPONSE RX` → `REGISTERED` → `JOIN_ACKNOWLEDGE TX` |
+   | Root | `Address 1:1 marked ACTIVE` |
 
-1. Complete `JOIN_RESPONSE` delivery but prevent `JOIN_ACKNOWLEDGE` (power joiner off right after it enters `REGISTERED`, or power-cycle joiner before ACK TX if timing allows).
-2. Bring joiner back so it re-joins with a **new** nonce (normal re-join) — that is a *new* allocation path, not Test 5.
-3. For true duplicates you need the **same nonce** retransmit while still waiting / pending — Test 4’s timeout retransmit is the intended path (`join_response_timeout` keeps sequence + nonce).
+6. Confirm only one `Allocated pending` for that nonce (duplicate says **retransmit**, not a new allocation).
+7. **Set `TEST5_DROP_FIRST_JOIN_RESPONSE` back to `0`**, rebuild, and re-flash the root before other demos.
+
+**Alternate: pair with Test 4 (no code change)**
+
+1. Run Test 4 so the joiner retransmits while the root already allocated a pending row (root heard the first request, joiner never got the response).
+2. On root RTT look for the same `Duplicate JOIN_REQUEST …; retransmit 1:n` lines.
+
+**Do not use a full joiner power-cycle after REGISTERED** as Test 5 evidence: that starts a *new* nonce and a *new* allocation path.
 
 **Pass when**
 
@@ -373,9 +387,36 @@ If the child can hear the root, it will pick **1:254** (hop 0) and DATA is one h
 ```text
 Child 1:2  --DATA dest=1:1-->  Parent 1:1  --DATA dest=1:254-->  Root
            source stays 1:2                 source stays 1:2
+           parent_id=1:1                    parent_id stays 1:1
 ```
 
-**Setup**
+**Recommended: `TEST8_FORCE_NON_ROOT_PARENT` (three boards, no shielding)**
+
+Join completes with hop-preferring selection on a desk, so B will usually pick the root. Prefer the compile-time hook below (same idea as Test 5’s drop-first-response flag).
+
+1. Flash Board R: `ROLE_ROOT`, keep `TEST8_FORCE_NON_ROOT_PARENT` **0**.
+2. Flash Board A (future parent): `ROLE_JOINING`, flag **0**. Power root + A; let A become **ACTIVE** as **1:1** (parent **1:254**).
+3. Flash Board B (child) with:
+
+   ```c
+   #define NODE_ROLE                   ROLE_JOINING
+   #define TEST8_FORCE_NON_ROOT_PARENT 1
+   ```
+
+4. Power / reset B while A and root stay up. Timeline:
+
+   | Side | What you should see |
+   |------|---------------------|
+   | B | `HEARTBEAT … from 1:254` may appear, but selection skips root |
+   | B | If only root replied: `TEST8: selection window ended with no non-root parent; keep PROBING` |
+   | B | When A answers: `TEST8: forced non-root parent 1:1 …` then `Parent selected 1:1 …` |
+   | B | `JOIN_REQUEST` with `parent=1:1` → `REGISTERED` → `DATA TX` toward **1:1** |
+   | A | `DATA forwarded origin=1:2 … -> 1:254` |
+   | Root | `DATA collected origin=1:2 …` |
+
+5. **Set `TEST8_FORCE_NON_ROOT_PARENT` back to `0`**, rebuild, and re-flash B before other demos.
+
+**Alternate: RF placement (no code change)**
 
 1. Flash root + two joiners (A = future parent, B = child).
 2. Bring up **root + A** first; let A join as **1:1** with parent **1:254**.
@@ -386,7 +427,7 @@ Child 1:2  --DATA dest=1:1-->  Parent 1:1  --DATA dest=1:254-->  Root
 
 **Procedure**
 
-1. On B: confirm `Parent selected 1:1 …`, join completes (`assigned` typically **1:2**), then `DATA TX` toward parent.
+1. On B: confirm `Parent selected 1:1 …` (and `TEST8: forced non-root parent …` if using the hook), join completes (`assigned` typically **1:2**), then `DATA TX` toward parent.
 2. On A (intermediate): look for `DATA RX` then:
 
    ```text
@@ -397,7 +438,7 @@ Child 1:2  --DATA dest=1:1-->  Parent 1:1  --DATA dest=1:254-->  Root
 3. On root:
 
    ```text
-   DATA collected origin=1:2 seq=… value=…
+   DATA collected origin=1:2 seq=…
    ```
 
    Origin must be the **child** address, not the relay.
@@ -408,7 +449,7 @@ Child 1:2  --DATA dest=1:1-->  Parent 1:1  --DATA dest=1:254-->  Root
 - Root collects DATA with that same origin address.
 - Child’s `source_id` is unchanged across the hop (`SECTION4_PROTOCOL_FLOW.md` §6).
 
-**If B always selects the root:** increase distance / shielding until B’s selection log shows parent `1:1`. Direct child→root DATA alone does **not** satisfy Test 8.
+**If B always selects the root (RF alternate):** increase distance / shielding until B’s selection log shows parent `1:1`. Direct child→root DATA alone does **not** satisfy Test 8.
 
 **Sim support:** M6 in `milestone_sim.py` exercises child → relay → root with preserved origin.
 

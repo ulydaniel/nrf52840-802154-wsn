@@ -111,7 +111,46 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  * ROLE_JOINING  — starts unassigned; gets 1:1..1:253 via join
  */
 
-#define NODE_ROLE         ROLE_ROOT
+#define NODE_ROLE         ROLE_JOINING
+
+/*
+ * Test 5 lab hook (ROOT builds only).
+ *
+ * Set to 1, flash the root, then reset a normal joining board.
+ * The root still allocates a pending address on the first
+ * JOIN_REQUEST but suppresses that JOIN_RESPONSE. The joiner
+ * times out (JOIN_RESPONSE_TIMEOUT_SECONDS), retransmits the
+ * same nonce, and the root hits the duplicate path:
+ *
+ *   Allocated pending 1:n ... nonce=N
+ *   Duplicate JOIN_REQUEST nonce=N; retransmit 1:n
+ *   JOIN_RESPONSE TX ...
+ *
+ * Set back to 0 after capturing RTT evidence.
+ */
+#define TEST5_DROP_FIRST_JOIN_RESPONSE  0
+
+/*
+ * Test 8 lab hook (JOINING builds only).
+ *
+ * Forces multi-hop parent selection without RF shielding:
+ * the joiner still collects HEARTBEATs from the root, but
+ * select_best_parent() skips ROOT_ADDRESS. Join starts only
+ * after a registered non-root node (e.g. 1:1) answers PROBE.
+ *
+ * Lab sequence:
+ *   1. Flash root (ROLE_ROOT) and one normal joiner (flag 0).
+ *      Let that joiner become ACTIVE (typically 1:1, parent 1:254).
+ *   2. Flash a second board ROLE_JOINING with this flag set to 1.
+ *   3. Expect: Parent selected 1:1 ... (not 1:254), then join,
+ *      DATA TX to parent, intermediate DATA FWD to root.
+ *
+ * If the window ends with only root candidates, the joiner
+ * stays in PROBING and retries on the next PROBE.
+ *
+ * Set back to 0 after capturing RTT evidence.
+ */
+#define TEST8_FORCE_NON_ROOT_PARENT  0
 
 
 /* =========================================================
@@ -2559,6 +2598,16 @@ static int select_best_parent(struct parent_candidate *out)
 			continue;
 		}
 
+#if TEST8_FORCE_NON_ROOT_PARENT
+		/*
+		 * Lab hook: ignore root so a hop-1 intermediate
+		 * becomes parent when both are in range (Test 8).
+		 */
+		if (address_is_root(parent_candidates[i].address)) {
+			continue;
+		}
+#endif
+
 		if ((best < 0) ||
 		    parent_candidate_better(
 			    &parent_candidates[i],
@@ -2674,9 +2723,27 @@ static void parent_selection_window_expired(void)
 	}
 
 	if (select_best_parent(&chosen)) {
+#if TEST8_FORCE_NON_ROOT_PARENT
+		LOG_WRN(
+			"TEST8: selection window ended with no non-root "
+			"parent; keep PROBING"
+		);
+		clear_parent_candidates();
+#else
 		LOG_WRN("Selection window ended with no candidates");
+#endif
 		return;
 	}
+
+#if TEST8_FORCE_NON_ROOT_PARENT
+	LOG_WRN(
+		"TEST8: forced non-root parent %u:%u hop=%u rssi=%d",
+		(unsigned int)ADDRESS_NETWORK(chosen.address),
+		(unsigned int)ADDRESS_NODE(chosen.address),
+		(unsigned int)chosen.hop_count,
+		(int)chosen.rssi_dbm
+	);
+#endif
 
 	start_join_with_parent(&chosen);
 }
@@ -2824,7 +2891,9 @@ static void data_timer_expired(void)
 /*
  * Forward a child's DATA one hop toward the root. Preserves the
  * original source_id / sequence / value so the root can attribute
- * the reading and detect gaps.
+ * the reading and detect gaps. Also keeps the originator's
+ * parent_id (tree parent); only destination is rewritten to this
+ * node's parent for the next hop.
  */
 static int forward_data_to_parent(const struct oz_packet *packet)
 {
@@ -2847,7 +2916,7 @@ static int forward_data_to_parent(const struct oz_packet *packet)
 
 	forward = *packet;
 	forward.destination_id = parent_address;
-	forward.parent_id = parent_address;
+	/* parent_id stays the originator's tree parent. */
 	forward.hop_count = hop_count;
 
 	print_packet("DATA FWD", &forward);
@@ -3435,11 +3504,25 @@ static void handle_join_request(
 		return;
 	}
 
+#if TEST5_DROP_FIRST_JOIN_RESPONSE
+	/*
+	 * Allocate only; omit JOIN_RESPONSE so the joiner's
+	 * 5 s timeout retransmits the same nonce (Test 5).
+	 */
+	LOG_WRN(
+		"TEST5: suppressed first JOIN_RESPONSE for %u:%u nonce=%u "
+		"(await duplicate JOIN_REQUEST)",
+		(unsigned int)ADDRESS_NETWORK(record->address),
+		(unsigned int)ADDRESS_NODE(record->address),
+		(unsigned int)join_nonce
+	);
+#else
 	(void)send_join_response_for_record(
 		record,
 		packet->sequence,
 		mac_dest_for_unassigned_peer(frame->mac_source)
 	);
+#endif
 #else
 	ARG_UNUSED(frame);
 	LOG_INF("JOIN_REQUEST ignored (not root)");

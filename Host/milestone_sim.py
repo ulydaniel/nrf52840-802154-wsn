@@ -592,7 +592,7 @@ def on_data(node: SimNode, pkt: OzPacket, frame: AirFrame, air: Air) -> None:
         message_type=MSG_DATA,
         source_id=pkt.source_id,  # preserve origin
         destination_id=node.parent_address,
-        parent_id=node.parent_address,
+        parent_id=pkt.parent_id,  # preserve originator's tree parent
         assigned_id=UNASSIGNED_ADDRESS,
         hop_count=pkt.hop_count,
         value=pkt.value,

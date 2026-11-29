@@ -93,7 +93,7 @@ struct oz_packet {
 | JOIN_REQUEST | join nonce | selected parent | unused | proposed child hop | request seq |
 | JOIN_RESPONSE | optional status | parent to install | **granted address** | child hop | response seq |
 | JOIN_ACKNOWLEDGE | unused | installed parent | accepted address | installed hop | ack seq |
-| DATA | sensor reading | sender parent (optional) | unused | sender hop | data seq |
+| DATA | sensor reading | originator's tree parent (preserved on forward) | unused | sender hop | data seq |
 | NETIDREQ/RESP | TBD | TBD | hint / unused | TBD | seq |
 
 ### Optional bodies
