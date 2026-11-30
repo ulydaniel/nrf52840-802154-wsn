@@ -27,14 +27,24 @@
  *                           Registered node
  *      Joining selects parent (lowest hop, then strongest RSSI,
  *      then lowest address), then:
- *      Joining (WAITING)  --JOIN_REQUEST----->  Root
+ *      Joining (WAITING)  --JOIN_REQUEST----->  Root (or parent for cluster)
  *      Joining (WAITING)  <-JOIN_RESPONSE-----  Root (assigns 1:n)
  *      Joining (REGISTERED)--JOIN_ACK-------->  Root (marks active)
+ *      Joining (REGISTERED)<-JOIN_ACTIVE_CONFIRM- Root
+ *      (joiner retries JOIN_ACK until confirm; then 1 Hz DATA)
+ *
+ *      Cluster tree (assignment §10 / Test 9):
+ *      Root network 1 admits ROOT_MAX_DIRECT_CHILDREN ACTIVE members.
+ *      When full, root stops HEARTBEAT / new JOIN_REQUEST handling.
+ *      A late joiner selects a member; that member sends NETID_REQUEST;
+ *      root grants a child network via NETID_RESPONSE; the joiner
+ *      becomes cluster head (N:254) and the member becomes a router.
  *
  *      Joining node: every K seconds a PROBE is broadcast.
  *      Heartbeats collected during a selection window drive
  *      parent choice. Join response timeouts retransmit the
  *      request or revert to UNREGISTERED / PROBING.
+ *      Lost JOIN_ACK is retried until ACTIVE confirm or give-up.
  *
  *      HEARTBEAT carries: probe RSSI, GUID, battery level
  *      and a heartbeat sequence number (see Message bodies).
@@ -152,6 +162,40 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  */
 #define TEST8_FORCE_NON_ROOT_PARENT  0
 
+/*
+ * Test 6 lab hook (ROOT builds only) — lost JOIN_ACK (Q6).
+ *
+ * Set to 1, flash the root, then reset a normal joining board.
+ * The root ignores the first JOIN_ACKNOWLEDGE (simulates air
+ * loss), so the joiner's ACK-retry timer retransmits until the
+ * root accepts a later ACK, marks ACTIVE, and sends
+ * JOIN_ACTIVE_CONFIRM.
+ *
+ * Expected evidence:
+ *   Root:   JOIN_ACKNOWLEDGE RX ... (first ignored by TEST6)
+ *   Joiner: JOIN_ACKNOWLEDGE TX ... (retry N/M)
+ *   Root:   Address 1:n marked ACTIVE + JOIN_ACTIVE_CONFIRM TX
+ *   Joiner: ACTIVE confirmed ... ; DATA collection started
+ *
+ * Set back to 0 after capturing RTT evidence.
+ */
+#define TEST6_DROP_FIRST_JOIN_ACK  0
+
+/*
+ * Test 9 / cluster-tree capacity (ROOT builds).
+ *
+ * Root network 1 accepts at most ROOT_MAX_DIRECT_CHILDREN ACTIVE
+ * members. When full, the root suppresses HEARTBEAT replies and
+ * ignores new JOIN_REQUEST allocations so a late joiner selects a
+ * registered member, which opens a NETID_REQUEST / NETID_RESPONSE
+ * exchange and forms a child cluster (see documentation/
+ * CLUSTER_TREE_MULTIHOP.md).
+ *
+ * Keep at 2 for the graded Test 9 demo. Raise only for experiments
+ * that need a larger root cluster without spawning child networks.
+ */
+#define ROOT_MAX_DIRECT_CHILDREN  2
+
 
 /* =========================================================
  * IEEE 802.15.4 configuration
@@ -196,6 +240,9 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 	((uint8_t)((uint16_t)(addr) & 0xFFU))
 
 #define NETWORK_ID_ROOT          1
+#define NETWORK_ID_FIRST_CHILD   2
+#define NETWORK_ID_LAST_CHILD    254
+#define NODE_ID_CLUSTER_HEAD     254
 
 #define ROOT_ADDRESS             MAKE_ADDRESS(NETWORK_ID_ROOT, 254)
 #define BROADCAST_ADDRESS        0xFFFF
@@ -209,6 +256,8 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 	MAKE_ADDRESS(NETWORK_ID_ROOT, NODE_ID_FIRST_ASSIGNABLE)
 #define ADDRESS_LAST_ASSIGNABLE \
 	MAKE_ADDRESS(NETWORK_ID_ROOT, NODE_ID_LAST_ASSIGNABLE)
+
+#define NETID_TABLE_CAPACITY     8
 
 
 /* =========================================================
@@ -249,6 +298,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  *      6 DATA
  *      7 NETIDREQ
  *      8 NETIDRESP
+ *      9 JOIN_ACTIVE_CONFIRM (root → joiner after ACTIVE)
  */
 #define MSG_TYPE_PROBE              1
 #define MSG_TYPE_HEARTBEAT          2
@@ -258,9 +308,10 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define MSG_TYPE_DATA               6
 #define MSG_TYPE_NETID_REQUEST      7
 #define MSG_TYPE_NETID_RESPONSE     8
+#define MSG_TYPE_JOIN_ACTIVE_CONFIRM 9
 
 #define MSG_TYPE_FIRST              MSG_TYPE_PROBE
-#define MSG_TYPE_LAST               MSG_TYPE_NETID_RESPONSE
+#define MSG_TYPE_LAST               MSG_TYPE_JOIN_ACTIVE_CONFIRM
 #define MSG_HANDLER_COUNT           (MSG_TYPE_LAST - MSG_TYPE_FIRST + 1)
 
 /*
@@ -287,8 +338,11 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define JOIN_RESPONSE_TIMEOUT_SECONDS    5
 #define JOIN_REQUEST_MAX_RETRIES         3
 #define JOIN_ACK_PENDING_TIMEOUT_SECONDS 10
+#define JOIN_ACK_RETRY_INTERVAL_SECONDS  2
+#define JOIN_ACK_MAX_RETRIES             4
 #define ADDRESS_TABLE_CAPACITY           16
 #define JOINING_LOOP_POLL_MS             100
+/* NETID_REQUEST retries piggy-back on the joiner's JOIN_REQUEST retries. */
 
 /*
  * Battery level is measured on the nRF52840 VDD rail with the
@@ -340,6 +394,10 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  *                      hop      = hop count for the new child
  *      JOIN_ACKNOWLEDGE assigned = address the joiner accepted
  *                      parent   = parent the joiner installed
+ *      JOIN_ACTIVE_CONFIRM assigned = address marked ACTIVE at root
+ *                      parent   = parent recorded in the table
+ *                      hop      = hop recorded in the table
+ *                      sequence = echoes JOIN_ACKNOWLEDGE sequence
  *      DATA            value    = sensor reading
  *                      hop      = hops remaining / sender hop
  *
@@ -583,6 +641,20 @@ static uint16_t selected_parent_address;
 static uint8_t selected_parent_hop;
 
 /*
+ * JOIN_ACK → ACTIVE confirm (Q6 mitigation).
+ * After JOIN_RESPONSE the joiner installs 1:n and retransmits
+ * JOIN_ACKNOWLEDGE until JOIN_ACTIVE_CONFIRM arrives (or give-up).
+ * DATA stays blocked while awaiting_confirm is true.
+ * join_timer is reused (mutually exclusive with JOIN_REQUEST wait).
+ */
+static bool join_ack_awaiting_confirm;
+static uint8_t join_ack_retries;
+static uint16_t join_ack_sequence;
+static uint16_t join_ack_assigned;
+static uint16_t join_ack_parent;
+static uint8_t join_ack_hop;
+
+/*
  * Post-registration DATA collection (§4.7).
  * Sensor value is a sequential counter sent every TX_PERIOD_MS.
  */
@@ -590,6 +662,35 @@ K_TIMER_DEFINE(data_timer, NULL, NULL);
 static int16_t sensor_value = 1;
 static uint16_t data_tx_sequence = 1;
 static bool data_collection_active;
+
+/*
+ * Cluster-tree roles (assignment §10 / Test 9).
+ * is_cluster_head: this node holds N:254 for a child network.
+ * is_router: this member sponsored a child cluster via NETID.
+ */
+static bool is_cluster_head;
+static bool is_router;
+
+/*
+ * Pending JOIN_REQUEST that this member is converting into a
+ * NETID_REQUEST toward the root (one outstanding cluster join).
+ */
+struct pending_cluster_join {
+	bool active;
+	uint16_t join_nonce;
+	uint16_t request_sequence;
+	uint16_t joiner_mac;
+	uint8_t proposed_hop;
+	uint16_t netid_request_sequence;
+	uint16_t granted_cluster_head;
+	bool grant_ready;
+};
+
+static struct pending_cluster_join pending_cluster;
+#endif
+
+#if NODE_ROLE == ROLE_ROOT && TEST6_DROP_FIRST_JOIN_ACK
+static bool test6_join_ack_dropped;
 #endif
 
 #if NODE_ROLE == ROLE_ROOT
@@ -615,6 +716,26 @@ struct address_record {
 };
 
 static struct address_record address_table[ADDRESS_TABLE_CAPACITY];
+
+/*
+ * Child-network grants (NETID_REQUEST / NETID_RESPONSE).
+ * Root allocates network IDs starting at NETWORK_ID_FIRST_CHILD.
+ */
+struct netid_record {
+	uint8_t network_id;
+	uint16_t router_address;
+	uint16_t cluster_head;
+	uint16_t join_nonce;
+	uint16_t request_sequence;
+	uint16_t joiner_mac;
+	uint8_t hop_count;
+	bool pending;
+	bool active;
+	bool in_use;
+};
+
+static struct netid_record netid_table[NETID_TABLE_CAPACITY];
+static uint8_t next_network_id = NETWORK_ID_FIRST_CHILD;
 
 /*
  * Per-originator DATA collection stats on the root (§4.7).
@@ -699,6 +820,20 @@ static bool address_is_root(uint16_t addr)
 	return addr == ROOT_ADDRESS;
 }
 
+/*
+ * True for a child-cluster head address N:254 (N != root network).
+ */
+static bool address_is_cluster_head_addr(uint16_t addr)
+{
+	uint8_t network = ADDRESS_NETWORK(addr);
+	uint8_t node = ADDRESS_NODE(addr);
+
+	return (network != NETWORK_ID_ROOT) &&
+	       (network != 0U) &&
+	       (network != 0xFFU) &&
+	       (node == NODE_ID_CLUSTER_HEAD);
+}
+
 static bool address_is_reserved(uint16_t addr)
 {
 	return (addr == RESERVED_ADDRESS) ||
@@ -708,15 +843,22 @@ static bool address_is_reserved(uint16_t addr)
 }
 
 /*
- * True for addresses the root may hand out: 1:1 .. 1:253.
+ * True for addresses a joiner may install from JOIN_RESPONSE:
+ *   - root-network members 1:1 .. 1:253
+ *   - any network's members N:1 .. N:253
+ *   - child cluster heads N:254 (N != 1)
  */
 static bool address_is_assignable(uint16_t addr)
 {
 	uint8_t network = ADDRESS_NETWORK(addr);
 	uint8_t node = ADDRESS_NODE(addr);
 
-	if (network != NETWORK_ID_ROOT) {
+	if ((network == 0U) || (network == 0xFFU)) {
 		return false;
+	}
+
+	if (address_is_cluster_head_addr(addr)) {
+		return true;
 	}
 
 	if ((node < NODE_ID_FIRST_ASSIGNABLE) ||
@@ -943,11 +1085,15 @@ static void set_node_state(enum node_state next)
 	log_node_state("FSM");
 }
 
-/* Normal DATA only after registration is complete. */
+/* Normal DATA only after registration is ACTIVE-confirmed. */
 static bool node_can_send_data(void)
 {
 	return (current_state == NODE_REGISTERED) &&
-	       !address_is_unassigned(local_address);
+	       !address_is_unassigned(local_address)
+#if NODE_ROLE == ROLE_JOINING
+	       && !join_ack_awaiting_confirm
+#endif
+	       ;
 }
 
 /* Discovery probes are owned by the PROBING state. */
@@ -957,12 +1103,40 @@ static bool node_can_send_probe(void)
 }
 
 /*
- * Only registered nodes (root today; later also joined routers)
- * answer probes with HEARTBEAT.
+ * Registered nodes answer PROBE with HEARTBEAT, except:
+ *   - root at capacity (Test 9: force late joiners onto members)
+ *   - cluster heads (formation demo: only ordinary members / routers)
  */
 static bool node_can_reply_heartbeat(void)
 {
-	return current_state == NODE_REGISTERED;
+	if (current_state != NODE_REGISTERED) {
+		return false;
+	}
+
+#if NODE_ROLE == ROLE_ROOT
+	{
+		size_t active = 0;
+		size_t i;
+
+		for (i = 0; i < ADDRESS_TABLE_CAPACITY; i++) {
+			if (address_table[i].in_use && address_table[i].active) {
+				active++;
+			}
+		}
+
+		if (active >= ROOT_MAX_DIRECT_CHILDREN) {
+			return false;
+		}
+	}
+#endif
+
+#if NODE_ROLE == ROLE_JOINING
+	if (is_cluster_head) {
+		return false;
+	}
+#endif
+
+	return true;
 }
 
 #if NODE_ROLE == ROLE_JOINING
@@ -982,6 +1156,17 @@ static void clear_join_request_state(void)
 	join_request_nonce = 0;
 	selected_parent_address = UNASSIGNED_ADDRESS;
 	selected_parent_hop = HOP_COUNT_UNKNOWN;
+	k_timer_stop(&join_timer);
+}
+
+static void clear_join_ack_state(void)
+{
+	join_ack_awaiting_confirm = false;
+	join_ack_retries = 0;
+	join_ack_sequence = 0;
+	join_ack_assigned = UNASSIGNED_ADDRESS;
+	join_ack_parent = UNASSIGNED_ADDRESS;
+	join_ack_hop = HOP_COUNT_UNKNOWN;
 	k_timer_stop(&join_timer);
 }
 
@@ -1022,6 +1207,7 @@ static void node_enter_probing(void)
 
 	clear_parent_candidates();
 	clear_join_request_state();
+	clear_join_ack_state();
 	stop_data_collection();
 
 	set_node_state(NODE_PROBING);
@@ -1038,9 +1224,13 @@ static void node_revert_to_unregistered(void)
 	hop_count = HOP_COUNT_UNKNOWN;
 	probe_outstanding = false;
 	probe_outstanding_sequence = 0;
+	is_cluster_head = false;
+	is_router = false;
+	memset(&pending_cluster, 0, sizeof(pending_cluster));
 
 	clear_parent_candidates();
 	clear_join_request_state();
+	clear_join_ack_state();
 	stop_data_collection();
 	k_timer_stop(&probe_timer);
 
@@ -1084,7 +1274,8 @@ static void node_enter_waiting_for_join_response(
 
 /*
  * WAITING_FOR_JOIN_RESPONSE → REGISTERED after JOIN_RESPONSE
- * + local short-address update. JOIN_ACKNOWLEDGE is sent by the caller.
+ * + local short-address update. Caller starts JOIN_ACK retries;
+ * DATA begins only after JOIN_ACTIVE_CONFIRM (Q6).
  */
 static void node_enter_registered(
 	uint16_t assigned_address,
@@ -1110,9 +1301,7 @@ static void node_enter_registered(
 	k_timer_stop(&probe_timer);
 
 	set_node_state(NODE_REGISTERED);
-	log_node_state("Registered");
-
-	start_data_collection();
+	log_node_state("Registered (awaiting ACTIVE confirm)");
 }
 #endif /* ROLE_JOINING */
 
@@ -1181,6 +1370,8 @@ static const char *message_type_name(uint8_t type)
 		return "NETID_REQUEST";
 	case MSG_TYPE_NETID_RESPONSE:
 		return "NETID_RESPONSE";
+	case MSG_TYPE_JOIN_ACTIVE_CONFIRM:
+		return "JOIN_ACTIVE_CONFIRM";
 	default:
 		return "UNKNOWN";
 	}
@@ -2478,6 +2669,228 @@ static void address_table_check_timeouts(void)
 	}
 }
 
+static size_t address_table_count_active(void)
+{
+	size_t i;
+	size_t active = 0;
+
+	for (i = 0; i < ADDRESS_TABLE_CAPACITY; i++) {
+		if (address_table[i].in_use && address_table[i].active) {
+			active++;
+		}
+	}
+
+	return active;
+}
+
+static bool root_network_at_capacity(void)
+{
+	return address_table_count_active() >= ROOT_MAX_DIRECT_CHILDREN;
+}
+
+static int netid_table_find_by_nonce(uint16_t join_nonce)
+{
+	size_t i;
+
+	for (i = 0; i < NETID_TABLE_CAPACITY; i++) {
+		if (netid_table[i].in_use &&
+		    (netid_table[i].join_nonce == join_nonce)) {
+			return (int)i;
+		}
+	}
+
+	return -ENOENT;
+}
+
+static int netid_table_find_by_cluster_head(uint16_t cluster_head)
+{
+	size_t i;
+
+	for (i = 0; i < NETID_TABLE_CAPACITY; i++) {
+		if (netid_table[i].in_use &&
+		    (netid_table[i].cluster_head == cluster_head)) {
+			return (int)i;
+		}
+	}
+
+	return -ENOENT;
+}
+
+static int netid_table_alloc_slot(void)
+{
+	size_t i;
+
+	for (i = 0; i < NETID_TABLE_CAPACITY; i++) {
+		if (!netid_table[i].in_use) {
+			return (int)i;
+		}
+	}
+
+	return -ENOMEM;
+}
+
+static bool netid_network_taken(uint8_t network_id)
+{
+	size_t i;
+
+	for (i = 0; i < NETID_TABLE_CAPACITY; i++) {
+		if (netid_table[i].in_use &&
+		    (netid_table[i].network_id == network_id)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static int netid_table_allocate(
+	uint16_t router_address,
+	uint16_t join_nonce,
+	uint16_t request_sequence,
+	uint16_t joiner_mac,
+	uint8_t child_hop,
+	struct netid_record **out_record)
+{
+	uint8_t candidate;
+	uint8_t scanned = 0;
+	int slot;
+
+	if (out_record == NULL) {
+		return -EINVAL;
+	}
+
+	*out_record = NULL;
+
+	slot = netid_table_alloc_slot();
+	if (slot < 0) {
+		return slot;
+	}
+
+	candidate = next_network_id;
+	while (scanned < (NETWORK_ID_LAST_CHILD - NETWORK_ID_FIRST_CHILD + 1)) {
+		if ((candidate >= NETWORK_ID_FIRST_CHILD) &&
+		    (candidate <= NETWORK_ID_LAST_CHILD) &&
+		    (candidate != NETWORK_ID_ROOT) &&
+		    !netid_network_taken(candidate)) {
+			break;
+		}
+
+		candidate++;
+		if (candidate > NETWORK_ID_LAST_CHILD) {
+			candidate = NETWORK_ID_FIRST_CHILD;
+		}
+		scanned++;
+	}
+
+	if (scanned >= (NETWORK_ID_LAST_CHILD - NETWORK_ID_FIRST_CHILD + 1)) {
+		return -ENOSPC;
+	}
+
+	memset(&netid_table[slot], 0, sizeof(netid_table[slot]));
+	netid_table[slot].network_id = candidate;
+	netid_table[slot].router_address = router_address;
+	netid_table[slot].cluster_head =
+		MAKE_ADDRESS(candidate, NODE_ID_CLUSTER_HEAD);
+	netid_table[slot].join_nonce = join_nonce;
+	netid_table[slot].request_sequence = request_sequence;
+	netid_table[slot].joiner_mac = joiner_mac;
+	netid_table[slot].hop_count = child_hop;
+	netid_table[slot].pending = true;
+	netid_table[slot].active = false;
+	netid_table[slot].in_use = true;
+
+	next_network_id = candidate + 1U;
+	if (next_network_id > NETWORK_ID_LAST_CHILD) {
+		next_network_id = NETWORK_ID_FIRST_CHILD;
+	}
+
+	*out_record = &netid_table[slot];
+
+	LOG_INF(
+		"Allocated network ID %u cluster head %u:%u via router %u:%u "
+		"nonce=%u hop=%u",
+		(unsigned int)candidate,
+		(unsigned int)ADDRESS_NETWORK(netid_table[slot].cluster_head),
+		(unsigned int)ADDRESS_NODE(netid_table[slot].cluster_head),
+		(unsigned int)ADDRESS_NETWORK(router_address),
+		(unsigned int)ADDRESS_NODE(router_address),
+		(unsigned int)join_nonce,
+		(unsigned int)child_hop
+	);
+
+	return 0;
+}
+
+static int send_netid_response_for_record(
+	const struct netid_record *record,
+	uint16_t request_sequence,
+	uint16_t mac_destination)
+{
+	struct oz_packet response;
+	int ret;
+
+	build_packet(
+		&response,
+		MSG_TYPE_NETID_RESPONSE,
+		record->router_address,
+		(int16_t)record->join_nonce,
+		request_sequence
+	);
+
+	response.parent_id = record->router_address;
+	response.assigned_id = record->cluster_head;
+	response.hop_count = record->hop_count;
+
+	print_packet("NETID_RESPONSE TX", &response);
+
+	ret = send_oz_packet(&response, mac_destination);
+	if (ret) {
+		LOG_ERR("NETID_RESPONSE TX failed: %d", ret);
+	} else {
+		LOG_INF(
+			"NETID_RESPONSE granted network %u cluster head %u:%u "
+			"to router %u:%u nonce=%u",
+			(unsigned int)record->network_id,
+			(unsigned int)ADDRESS_NETWORK(record->cluster_head),
+			(unsigned int)ADDRESS_NODE(record->cluster_head),
+			(unsigned int)ADDRESS_NETWORK(record->router_address),
+			(unsigned int)ADDRESS_NODE(record->router_address),
+			(unsigned int)record->join_nonce
+		);
+	}
+
+	return ret;
+}
+
+static int send_join_active_confirm_netid(
+	const struct netid_record *record,
+	uint16_t sequence)
+{
+	struct oz_packet confirm;
+	int ret;
+
+	build_packet(
+		&confirm,
+		MSG_TYPE_JOIN_ACTIVE_CONFIRM,
+		record->cluster_head,
+		0,
+		sequence
+	);
+
+	confirm.parent_id = record->router_address;
+	confirm.assigned_id = record->cluster_head;
+	confirm.hop_count = record->hop_count;
+
+	print_packet("JOIN_ACTIVE_CONFIRM TX", &confirm);
+
+	ret = send_oz_packet(&confirm, record->cluster_head);
+	if (ret) {
+		LOG_ERR("JOIN_ACTIVE_CONFIRM TX failed: %d", ret);
+	}
+
+	return ret;
+}
+
 static int send_join_response_for_record(
 	const struct address_record *record,
 	uint16_t request_sequence,
@@ -2503,6 +2916,39 @@ static int send_join_response_for_record(
 	ret = send_oz_packet(&response, mac_destination);
 	if (ret) {
 		LOG_ERR("JOIN_RESPONSE TX failed: %d", ret);
+	}
+
+	return ret;
+}
+
+/*
+ * Root → joiner: membership is ACTIVE. Echoes the ACK sequence so
+ * the joiner can stop JOIN_ACK retries (Q6).
+ */
+static int send_join_active_confirm(
+	const struct address_record *record,
+	uint16_t sequence)
+{
+	struct oz_packet confirm;
+	int ret;
+
+	build_packet(
+		&confirm,
+		MSG_TYPE_JOIN_ACTIVE_CONFIRM,
+		record->address,
+		0,
+		sequence
+	);
+
+	confirm.parent_id = record->parent;
+	confirm.assigned_id = record->address;
+	confirm.hop_count = record->hop_count;
+
+	print_packet("JOIN_ACTIVE_CONFIRM TX", &confirm);
+
+	ret = send_oz_packet(&confirm, record->address);
+	if (ret) {
+		LOG_ERR("JOIN_ACTIVE_CONFIRM TX failed: %d", ret);
 	}
 
 	return ret;
@@ -2627,12 +3073,36 @@ static int select_best_parent(struct parent_candidate *out)
 static int send_join_request(void)
 {
 	struct oz_packet request;
+	uint16_t oz_destination;
+	uint16_t mac_destination;
 	int ret;
+
+	/*
+	 * Same-network join (incl. Test 8 multi-hop via root table):
+	 * address JOIN_REQUEST to the root.
+	 *
+	 * Cluster formation (Test 9): when the selected parent is a
+	 * non-root member, address JOIN_REQUEST to that parent so it
+	 * can open a NETID_REQUEST. TEST8_FORCE_NON_ROOT_PARENT keeps
+	 * the root path so existing Test 8 evidence stays valid.
+	 */
+#if TEST8_FORCE_NON_ROOT_PARENT
+	oz_destination = ROOT_ADDRESS;
+	mac_destination = ROOT_ADDRESS;
+#else
+	if (address_is_root(selected_parent_address)) {
+		oz_destination = ROOT_ADDRESS;
+		mac_destination = ROOT_ADDRESS;
+	} else {
+		oz_destination = selected_parent_address;
+		mac_destination = selected_parent_address;
+	}
+#endif
 
 	build_packet(
 		&request,
 		MSG_TYPE_JOIN_REQUEST,
-		ROOT_ADDRESS,
+		oz_destination,
 		(int16_t)join_request_nonce,
 		join_request_sequence
 	);
@@ -2645,7 +3115,7 @@ static int send_join_request(void)
 
 	print_packet("JOIN_REQUEST TX", &request);
 
-	ret = send_oz_packet(&request, ROOT_ADDRESS);
+	ret = send_oz_packet(&request, mac_destination);
 	if (ret) {
 		LOG_ERR("JOIN_REQUEST TX failed: %d", ret);
 		return ret;
@@ -2659,14 +3129,114 @@ static int send_join_request(void)
 	);
 
 	LOG_INF(
-		"JOIN_REQUEST seq=%u nonce=%u parent=%u:%u hop=%u (retry %u/%u)",
+		"JOIN_REQUEST seq=%u nonce=%u parent=%u:%u hop=%u dest=%u:%u "
+		"(retry %u/%u)",
 		(unsigned int)join_request_sequence,
 		(unsigned int)join_request_nonce,
 		(unsigned int)ADDRESS_NETWORK(selected_parent_address),
 		(unsigned int)ADDRESS_NODE(selected_parent_address),
 		(unsigned int)request.hop_count,
+		(unsigned int)ADDRESS_NETWORK(oz_destination),
+		(unsigned int)ADDRESS_NODE(oz_destination),
 		(unsigned int)join_request_retries,
 		(unsigned int)JOIN_REQUEST_MAX_RETRIES
+	);
+
+	return 0;
+}
+
+/*
+ * Member → root: ask for a new child-network ID on behalf of a
+ * joiner that selected this node as parent (Test 9 cluster path).
+ */
+static int send_netid_request(void)
+{
+	struct oz_packet request;
+	int ret;
+
+	if (!pending_cluster.active) {
+		return -EINVAL;
+	}
+
+	pending_cluster.netid_request_sequence = tx_sequence++;
+
+	build_packet(
+		&request,
+		MSG_TYPE_NETID_REQUEST,
+		ROOT_ADDRESS,
+		(int16_t)pending_cluster.join_nonce,
+		pending_cluster.netid_request_sequence
+	);
+
+	request.parent_id = local_address;
+	request.assigned_id = UNASSIGNED_ADDRESS;
+	request.hop_count = pending_cluster.proposed_hop;
+
+	print_packet("NETID_REQUEST TX", &request);
+
+	ret = send_oz_packet(&request, ROOT_ADDRESS);
+	if (ret) {
+		LOG_ERR("NETID_REQUEST TX failed: %d", ret);
+		return ret;
+	}
+
+	LOG_INF(
+		"NETID_REQUEST seq=%u nonce=%u router=%u:%u proposed_hop=%u "
+		"(await NETID_RESPONSE)",
+		(unsigned int)pending_cluster.netid_request_sequence,
+		(unsigned int)pending_cluster.join_nonce,
+		(unsigned int)ADDRESS_NETWORK(local_address),
+		(unsigned int)ADDRESS_NODE(local_address),
+		(unsigned int)pending_cluster.proposed_hop
+	);
+
+	return 0;
+}
+
+/*
+ * After NETID_RESPONSE: member becomes router and completes the
+ * joiner's handshake with JOIN_RESPONSE (assigned = N:254).
+ */
+static int send_cluster_join_response(void)
+{
+	struct oz_packet response;
+	int ret;
+
+	if (!pending_cluster.active || !pending_cluster.grant_ready) {
+		return -EINVAL;
+	}
+
+	build_packet(
+		&response,
+		MSG_TYPE_JOIN_RESPONSE,
+		UNASSIGNED_ADDRESS,
+		0,
+		pending_cluster.request_sequence
+	);
+
+	response.parent_id = local_address;
+	response.assigned_id = pending_cluster.granted_cluster_head;
+	response.hop_count = pending_cluster.proposed_hop;
+
+	print_packet("JOIN_RESPONSE TX", &response);
+
+	ret = send_oz_packet(
+		&response,
+		mac_dest_for_unassigned_peer(pending_cluster.joiner_mac)
+	);
+	if (ret) {
+		LOG_ERR("Cluster JOIN_RESPONSE TX failed: %d", ret);
+		return ret;
+	}
+
+	LOG_INF(
+		"Cluster JOIN_RESPONSE assigned %u:%u parent=%u:%u hop=%u "
+		"(joiner becomes CLUSTER HEAD; this node is ROUTER)",
+		(unsigned int)ADDRESS_NETWORK(pending_cluster.granted_cluster_head),
+		(unsigned int)ADDRESS_NODE(pending_cluster.granted_cluster_head),
+		(unsigned int)ADDRESS_NETWORK(local_address),
+		(unsigned int)ADDRESS_NODE(local_address),
+		(unsigned int)pending_cluster.proposed_hop
 	);
 
 	return 0;
@@ -2821,6 +3391,91 @@ static int send_join_acknowledge(
 	}
 
 	return ret;
+}
+
+/*
+ * Begin / continue the JOIN_ACK → ACTIVE confirm handshake.
+ * First call sends ACK immediately; timeouts retransmit until
+ * JOIN_ACTIVE_CONFIRM or JOIN_ACK_MAX_RETRIES (Q6).
+ */
+static void start_join_ack_confirm(
+	uint16_t assigned,
+	uint16_t parent,
+	uint8_t hop,
+	uint16_t sequence)
+{
+	join_ack_awaiting_confirm = true;
+	join_ack_retries = 0;
+	join_ack_sequence = sequence;
+	join_ack_assigned = assigned;
+	join_ack_parent = parent;
+	join_ack_hop = hop;
+
+	(void)send_join_acknowledge(assigned, parent, hop, sequence);
+
+	k_timer_start(
+		&join_timer,
+		K_SECONDS(JOIN_ACK_RETRY_INTERVAL_SECONDS),
+		K_NO_WAIT
+	);
+
+	LOG_INF(
+		"JOIN_ACK confirm wait started for %u:%u (interval=%u s, max_retries=%u)",
+		(unsigned int)ADDRESS_NETWORK(assigned),
+		(unsigned int)ADDRESS_NODE(assigned),
+		(unsigned int)JOIN_ACK_RETRY_INTERVAL_SECONDS,
+		(unsigned int)JOIN_ACK_MAX_RETRIES
+	);
+}
+
+static void join_ack_confirm_timeout(void)
+{
+	if (!join_ack_awaiting_confirm ||
+	    (current_state != NODE_REGISTERED)) {
+		return;
+	}
+
+	join_ack_retries++;
+
+	if (join_ack_retries > JOIN_ACK_MAX_RETRIES) {
+		LOG_ERR(
+			"JOIN_ACK confirm timeout after %u retries; "
+			"revert to avoid duplicate address %u:%u",
+			(unsigned int)JOIN_ACK_MAX_RETRIES,
+			(unsigned int)ADDRESS_NETWORK(join_ack_assigned),
+			(unsigned int)ADDRESS_NODE(join_ack_assigned)
+		);
+		node_revert_to_unregistered();
+		node_enter_probing();
+		k_timer_start(
+			&probe_timer,
+			K_SECONDS(probe_k_seconds),
+			K_NO_WAIT
+		);
+		return;
+	}
+
+	LOG_WRN(
+		"JOIN_ACTIVE_CONFIRM timeout; retransmitting JOIN_ACKNOWLEDGE (%u/%u)",
+		(unsigned int)join_ack_retries,
+		(unsigned int)JOIN_ACK_MAX_RETRIES
+	);
+
+	if (send_join_acknowledge(
+		    join_ack_assigned,
+		    join_ack_parent,
+		    join_ack_hop,
+		    join_ack_sequence)) {
+		LOG_ERR(
+			"JOIN_ACKNOWLEDGE retransmit failed; restarting ACK timer"
+		);
+	}
+
+	k_timer_start(
+		&join_timer,
+		K_SECONDS(JOIN_ACK_RETRY_INTERVAL_SECONDS),
+		K_NO_WAIT
+	);
 }
 
 /*
@@ -3231,6 +3886,30 @@ static void handle_probe(
 	int ret;
 
 	if (!node_can_reply_heartbeat()) {
+#if NODE_ROLE == ROLE_ROOT
+		if ((current_state == NODE_REGISTERED) &&
+		    root_network_at_capacity()) {
+			LOG_INF(
+				"PROBE seq=%u ignored (root at capacity %u; "
+				"Test 9 cluster path via members)",
+				(unsigned int)packet->sequence,
+				(unsigned int)ROOT_MAX_DIRECT_CHILDREN
+			);
+			return;
+		}
+#endif
+#if NODE_ROLE == ROLE_JOINING
+		if ((current_state == NODE_REGISTERED) && is_cluster_head) {
+			LOG_INF(
+				"PROBE seq=%u ignored (cluster head %u:%u does "
+				"not HEARTBEAT)",
+				(unsigned int)packet->sequence,
+				(unsigned int)ADDRESS_NETWORK(local_address),
+				(unsigned int)ADDRESS_NODE(local_address)
+			);
+			return;
+		}
+#endif
 		LOG_INF(
 			"PROBE seq=%u ignored (state=%s; only REGISTERED replies)",
 			(unsigned int)packet->sequence,
@@ -3405,6 +4084,9 @@ static void handle_heartbeat(
  * and transmits JOIN_RESPONSE. Duplicate requests with the same
  * join nonce retransmit the original assignment — never a second
  * address (nonce distinguishes concurrent 0xFFFE joiners).
+ *
+ * Registered members (Test 9): when nominated as parent, start a
+ * NETID_REQUEST so the root can grant a child cluster.
  */
 static void handle_join_request(
 	const struct oz_packet *packet,
@@ -3483,6 +4165,15 @@ static void handle_join_request(
 		return;
 	}
 
+	if (root_network_at_capacity()) {
+		LOG_WRN(
+			"JOIN_REQUEST ignored: root network at capacity "
+			"(%u ACTIVE); use member NETID / cluster path",
+			(unsigned int)ROOT_MAX_DIRECT_CHILDREN
+		);
+		return;
+	}
+
 	parent_hop = address_table_parent_hop(packet->parent_id);
 	if (parent_hop == HOP_COUNT_UNKNOWN) {
 		LOG_WRN("JOIN_REQUEST rejected: parent hop unknown");
@@ -3523,16 +4214,105 @@ static void handle_join_request(
 		mac_dest_for_unassigned_peer(frame->mac_source)
 	);
 #endif
+#elif NODE_ROLE == ROLE_JOINING
+	uint16_t join_nonce = (uint16_t)packet->value;
+
+	if ((current_state != NODE_REGISTERED) ||
+	    !node_can_send_data() ||
+	    is_cluster_head) {
+		LOG_INF(
+			"JOIN_REQUEST ignored (state=%s cluster_head=%d; "
+			"only ACTIVE non-cluster members sponsor NETID)",
+			node_state_name(current_state),
+			(int)is_cluster_head
+		);
+		return;
+	}
+
+	if (packet->parent_id != local_address) {
+		LOG_INF(
+			"JOIN_REQUEST ignored (parent=%u:%u local=%u:%u)",
+			(unsigned int)ADDRESS_NETWORK(packet->parent_id),
+			(unsigned int)ADDRESS_NODE(packet->parent_id),
+			(unsigned int)ADDRESS_NETWORK(local_address),
+			(unsigned int)ADDRESS_NODE(local_address)
+		);
+		return;
+	}
+
+	if (join_nonce == 0) {
+		LOG_WRN("JOIN_REQUEST rejected: join nonce is zero");
+		return;
+	}
+
+	if (pending_cluster.active &&
+	    (pending_cluster.join_nonce == join_nonce)) {
+		pending_cluster.request_sequence = packet->sequence;
+		pending_cluster.joiner_mac = frame->mac_source;
+		pending_cluster.proposed_hop = packet->hop_count;
+
+		if (pending_cluster.grant_ready) {
+			LOG_INF(
+				"Duplicate JOIN_REQUEST nonce=%u; retransmit "
+				"cluster JOIN_RESPONSE %u:%u",
+				(unsigned int)join_nonce,
+				(unsigned int)ADDRESS_NETWORK(
+					pending_cluster.granted_cluster_head),
+				(unsigned int)ADDRESS_NODE(
+					pending_cluster.granted_cluster_head)
+			);
+			(void)send_cluster_join_response();
+		} else {
+			LOG_INF(
+				"Duplicate JOIN_REQUEST nonce=%u; retransmit "
+				"NETID_REQUEST",
+				(unsigned int)join_nonce
+			);
+			(void)send_netid_request();
+		}
+		return;
+	}
+
+	if (pending_cluster.active) {
+		LOG_WRN(
+			"JOIN_REQUEST ignored: already sponsoring nonce=%u",
+			(unsigned int)pending_cluster.join_nonce
+		);
+		return;
+	}
+
+	memset(&pending_cluster, 0, sizeof(pending_cluster));
+	pending_cluster.active = true;
+	pending_cluster.join_nonce = join_nonce;
+	pending_cluster.request_sequence = packet->sequence;
+	pending_cluster.joiner_mac = frame->mac_source;
+	pending_cluster.proposed_hop =
+		(packet->hop_count == HOP_COUNT_UNKNOWN) ?
+		((hop_count == HOP_COUNT_UNKNOWN) ?
+		 HOP_COUNT_UNKNOWN :
+		 (uint8_t)(hop_count + 1U)) :
+		packet->hop_count;
+
+	LOG_INF(
+		"Registered member initiating NETID_REQUEST for joiner "
+		"nonce=%u (cluster-tree formation)",
+		(unsigned int)join_nonce
+	);
+
+	if (send_netid_request()) {
+		LOG_ERR("NETID_REQUEST failed; clearing pending cluster join");
+		memset(&pending_cluster, 0, sizeof(pending_cluster));
+	}
 #else
 	ARG_UNUSED(frame);
-	LOG_INF("JOIN_REQUEST ignored (not root)");
+	LOG_INF("JOIN_REQUEST ignored (unsupported role)");
 #endif
 }
 
 
 /*
  * JOIN_RESPONSE: joiner installs the assigned address, enters
- * REGISTERED, and confirms with JOIN_ACKNOWLEDGE.
+ * REGISTERED, and starts JOIN_ACK retries until ACTIVE confirm.
  */
 static void handle_join_response(
 	const struct oz_packet *packet,
@@ -3596,7 +4376,18 @@ static void handle_join_response(
 		return;
 	}
 
-	(void)send_join_acknowledge(
+	if (address_is_cluster_head_addr(packet->assigned_id)) {
+		is_cluster_head = true;
+		LOG_INF(
+			"Node initiating JOIN_REQUEST assigned network %u "
+			"and becomes CLUSTER HEAD (%u:%u)",
+			(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
+			(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
+			(unsigned int)ADDRESS_NODE(packet->assigned_id)
+		);
+	}
+
+	start_join_ack_confirm(
 		packet->assigned_id,
 		packet->parent_id,
 		packet->hop_count,
@@ -3604,12 +4395,14 @@ static void handle_join_response(
 	);
 
 	LOG_INF(
-		"Node REGISTERED at %u:%u parent=%u:%u hop=%u",
+		"Node REGISTERED at %u:%u parent=%u:%u hop=%u%s "
+		"(DATA after ACTIVE confirm)",
 		(unsigned int)ADDRESS_NETWORK(local_address),
 		(unsigned int)ADDRESS_NODE(local_address),
 		(unsigned int)ADDRESS_NETWORK(parent_address),
 		(unsigned int)ADDRESS_NODE(parent_address),
-		(unsigned int)hop_count
+		(unsigned int)hop_count,
+		is_cluster_head ? " [CLUSTER HEAD]" : ""
 	);
 #else
 	LOG_INF("JOIN_RESPONSE ignored (not joining)");
@@ -3618,7 +4411,9 @@ static void handle_join_response(
 
 
 /*
- * JOIN_ACKNOWLEDGE: root marks the pending allocation active.
+ * JOIN_ACKNOWLEDGE: root marks the pending allocation ACTIVE and
+ * replies with JOIN_ACTIVE_CONFIRM. Duplicate ACKs for an already
+ * ACTIVE row retransmit the confirm (lost-confirm recovery).
  */
 static void handle_join_acknowledge(
 	const struct oz_packet *packet,
@@ -3638,6 +4433,7 @@ static void handle_join_acknowledge(
 
 #if NODE_ROLE == ROLE_ROOT
 	int idx;
+	bool already_active;
 
 	if (!address_is_root(local_address) ||
 	    (current_state != NODE_REGISTERED)) {
@@ -3650,33 +4446,198 @@ static void handle_join_acknowledge(
 		return;
 	}
 
+#if TEST6_DROP_FIRST_JOIN_ACK
+	/*
+	 * Simulate a lost JOIN_ACK on the air: ignore the first
+	 * ACK so the joiner's retry path must complete the handshake.
+	 */
+	if (!test6_join_ack_dropped) {
+		test6_join_ack_dropped = true;
+		LOG_WRN(
+			"TEST6: dropped first JOIN_ACKNOWLEDGE for %u:%u "
+			"(await JOIN_ACK retry)",
+			(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
+			(unsigned int)ADDRESS_NODE(packet->assigned_id)
+		);
+		return;
+	}
+#endif
+
 	idx = address_table_find_by_assigned(packet->assigned_id);
+	if (idx >= 0) {
+		already_active = address_table[idx].active &&
+				 !address_table[idx].pending;
+
+		address_table[idx].pending = false;
+		address_table[idx].active = true;
+		address_table[idx].requester_mac = frame->mac_source;
+		address_table[idx].parent = packet->parent_id;
+		address_table[idx].hop_count = packet->hop_count;
+
+		if (already_active) {
+			LOG_INF(
+				"Duplicate JOIN_ACKNOWLEDGE for ACTIVE %u:%u; "
+				"retransmit JOIN_ACTIVE_CONFIRM",
+				(unsigned int)ADDRESS_NETWORK(
+					address_table[idx].address),
+				(unsigned int)ADDRESS_NODE(
+					address_table[idx].address)
+			);
+		} else {
+			LOG_INF(
+				"Address %u:%u marked ACTIVE (parent=%u:%u hop=%u)",
+				(unsigned int)ADDRESS_NETWORK(
+					address_table[idx].address),
+				(unsigned int)ADDRESS_NODE(
+					address_table[idx].address),
+				(unsigned int)ADDRESS_NETWORK(
+					address_table[idx].parent),
+				(unsigned int)ADDRESS_NODE(
+					address_table[idx].parent),
+				(unsigned int)address_table[idx].hop_count
+			);
+		}
+
+		(void)send_join_active_confirm(
+			&address_table[idx],
+			packet->sequence
+		);
+
+		if (root_network_at_capacity()) {
+			LOG_WRN(
+				"Root network at capacity (%u ACTIVE); "
+				"suppressing HEARTBEAT and new JOIN allocations "
+				"(Test 9 cluster path)",
+				(unsigned int)ROOT_MAX_DIRECT_CHILDREN
+			);
+		}
+		return;
+	}
+
+	/* Cluster-head ACK: activate the NETID grant instead. */
+	idx = netid_table_find_by_cluster_head(packet->assigned_id);
 	if (idx < 0) {
 		LOG_WRN(
-			"JOIN_ACKNOWLEDGE for unknown address %u:%u",
+			"JOIN_ACKNOWLEDGE for unknown address %u:%u "
+			"(pending may have timed out; joiner should rejoin)",
 			(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
 			(unsigned int)ADDRESS_NODE(packet->assigned_id)
 		);
 		return;
 	}
 
-	address_table[idx].pending = false;
-	address_table[idx].active = true;
-	address_table[idx].requester_mac = frame->mac_source;
-	address_table[idx].parent = packet->parent_id;
-	address_table[idx].hop_count = packet->hop_count;
+	already_active = netid_table[idx].active &&
+			 !netid_table[idx].pending;
 
-	LOG_INF(
-		"Address %u:%u marked ACTIVE (parent=%u:%u hop=%u)",
-		(unsigned int)ADDRESS_NETWORK(address_table[idx].address),
-		(unsigned int)ADDRESS_NODE(address_table[idx].address),
-		(unsigned int)ADDRESS_NETWORK(address_table[idx].parent),
-		(unsigned int)ADDRESS_NODE(address_table[idx].parent),
-		(unsigned int)address_table[idx].hop_count
+	netid_table[idx].pending = false;
+	netid_table[idx].active = true;
+	netid_table[idx].joiner_mac = frame->mac_source;
+	netid_table[idx].router_address = packet->parent_id;
+	netid_table[idx].hop_count = packet->hop_count;
+
+	if (already_active) {
+		LOG_INF(
+			"Duplicate JOIN_ACKNOWLEDGE for ACTIVE cluster head "
+			"%u:%u; retransmit JOIN_ACTIVE_CONFIRM",
+			(unsigned int)ADDRESS_NETWORK(
+				netid_table[idx].cluster_head),
+			(unsigned int)ADDRESS_NODE(
+				netid_table[idx].cluster_head)
+		);
+	} else {
+		LOG_INF(
+			"Cluster head %u:%u marked ACTIVE (router=%u:%u hop=%u)",
+			(unsigned int)ADDRESS_NETWORK(
+				netid_table[idx].cluster_head),
+			(unsigned int)ADDRESS_NODE(
+				netid_table[idx].cluster_head),
+			(unsigned int)ADDRESS_NETWORK(
+				netid_table[idx].router_address),
+			(unsigned int)ADDRESS_NODE(
+				netid_table[idx].router_address),
+			(unsigned int)netid_table[idx].hop_count
+		);
+	}
+
+	(void)send_join_active_confirm_netid(
+		&netid_table[idx],
+		packet->sequence
 	);
 #else
 	ARG_UNUSED(frame);
 	LOG_INF("JOIN_ACKNOWLEDGE ignored (not root)");
+#endif
+}
+
+
+/*
+ * JOIN_ACTIVE_CONFIRM: joiner stops ACK retries and starts DATA.
+ * Prevents the Q6 inconsistency where the child believes it owns
+ * 1:n while the root never activated (or later reallocated) it.
+ */
+static void handle_join_active_confirm(
+	const struct oz_packet *packet,
+	const struct received_frame *frame)
+{
+	ARG_UNUSED(frame);
+
+	print_packet("JOIN_ACTIVE_CONFIRM RX", packet);
+
+	LOG_INF(
+		"JOIN_ACTIVE_CONFIRM seq=%u assigned=%u:%u parent=%u:%u hop=%u",
+		(unsigned int)packet->sequence,
+		(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
+		(unsigned int)ADDRESS_NODE(packet->assigned_id),
+		(unsigned int)ADDRESS_NETWORK(packet->parent_id),
+		(unsigned int)ADDRESS_NODE(packet->parent_id),
+		(unsigned int)packet->hop_count
+	);
+
+#if NODE_ROLE == ROLE_JOINING
+	if ((current_state != NODE_REGISTERED) ||
+	    !join_ack_awaiting_confirm) {
+		LOG_INF(
+			"JOIN_ACTIVE_CONFIRM ignored (state=%s awaiting=%d)",
+			node_state_name(current_state),
+			(int)join_ack_awaiting_confirm
+		);
+		return;
+	}
+
+	if (packet->assigned_id != local_address) {
+		LOG_WRN(
+			"JOIN_ACTIVE_CONFIRM assigned %u:%u ignored (local=%u:%u)",
+			(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
+			(unsigned int)ADDRESS_NODE(packet->assigned_id),
+			(unsigned int)ADDRESS_NETWORK(local_address),
+			(unsigned int)ADDRESS_NODE(local_address)
+		);
+		return;
+	}
+
+	if (packet->sequence != join_ack_sequence) {
+		LOG_WRN(
+			"JOIN_ACTIVE_CONFIRM seq=%u ignored (expected seq=%u)",
+			(unsigned int)packet->sequence,
+			(unsigned int)join_ack_sequence
+		);
+		return;
+	}
+
+	clear_join_ack_state();
+
+	LOG_INF(
+		"ACTIVE confirmed by root for %u:%u parent=%u:%u hop=%u",
+		(unsigned int)ADDRESS_NETWORK(local_address),
+		(unsigned int)ADDRESS_NODE(local_address),
+		(unsigned int)ADDRESS_NETWORK(parent_address),
+		(unsigned int)ADDRESS_NODE(parent_address),
+		(unsigned int)hop_count
+	);
+
+	start_data_collection();
+#else
+	LOG_INF("JOIN_ACTIVE_CONFIRM ignored (not joining)");
 #endif
 }
 
@@ -3747,26 +4708,140 @@ static void handle_data(
 
 
 /*
- * NETIDREQ / NETIDRESP: reserved for multi-network ID
- * discovery. Decode + log only until that design lands.
+ * NETID_REQUEST: member → root. Root allocates the next free
+ * network ID and returns NETID_RESPONSE (cluster-tree / Test 9).
+ * Duplicate nonces retransmit the same grant.
  */
 static void handle_netid_request(
 	const struct oz_packet *packet,
 	const struct received_frame *frame)
 {
-	ARG_UNUSED(frame);
-
 	print_packet("NETID_REQUEST RX", packet);
 
 	LOG_INF(
-		"NETID_REQUEST seq=%u from %u:%u (multi-net reserved; not implemented)",
+		"NETID_REQUEST seq=%u from %u:%u parent=%u:%u nonce=%u hop=%u",
 		(unsigned int)packet->sequence,
 		(unsigned int)ADDRESS_NETWORK(packet->source_id),
-		(unsigned int)ADDRESS_NODE(packet->source_id)
+		(unsigned int)ADDRESS_NODE(packet->source_id),
+		(unsigned int)ADDRESS_NETWORK(packet->parent_id),
+		(unsigned int)ADDRESS_NODE(packet->parent_id),
+		(unsigned int)(uint16_t)packet->value,
+		(unsigned int)packet->hop_count
 	);
+
+#if NODE_ROLE == ROLE_ROOT
+	struct netid_record *record = NULL;
+	uint16_t join_nonce = (uint16_t)packet->value;
+	uint16_t router = packet->source_id;
+	uint8_t child_hop;
+	int idx;
+	int ret;
+
+	if (!address_is_root(local_address) ||
+	    (current_state != NODE_REGISTERED)) {
+		LOG_INF(
+			"NETID_REQUEST ignored (local=%u:%u state=%s)",
+			(unsigned int)ADDRESS_NETWORK(local_address),
+			(unsigned int)ADDRESS_NODE(local_address),
+			node_state_name(current_state)
+		);
+		return;
+	}
+
+	if (join_nonce == 0) {
+		LOG_WRN("NETID_REQUEST rejected: join nonce is zero");
+		return;
+	}
+
+	if (!address_table_parent_ok(router)) {
+		LOG_WRN(
+			"NETID_REQUEST rejected: router %u:%u not active",
+			(unsigned int)ADDRESS_NETWORK(router),
+			(unsigned int)ADDRESS_NODE(router)
+		);
+		return;
+	}
+
+	if (address_is_root(router) || address_is_cluster_head_addr(router)) {
+		LOG_WRN(
+			"NETID_REQUEST rejected: router must be an ordinary "
+			"registered member (%u:%u)",
+			(unsigned int)ADDRESS_NETWORK(router),
+			(unsigned int)ADDRESS_NODE(router)
+		);
+		return;
+	}
+
+	idx = netid_table_find_by_nonce(join_nonce);
+	if (idx >= 0) {
+		record = &netid_table[idx];
+		record->request_sequence = packet->sequence;
+		record->router_address = router;
+
+		LOG_INF(
+			"Duplicate NETID_REQUEST nonce=%u; retransmit "
+			"network %u cluster head %u:%u",
+			(unsigned int)join_nonce,
+			(unsigned int)record->network_id,
+			(unsigned int)ADDRESS_NETWORK(record->cluster_head),
+			(unsigned int)ADDRESS_NODE(record->cluster_head)
+		);
+
+		(void)send_netid_response_for_record(
+			record,
+			packet->sequence,
+			router
+		);
+		return;
+	}
+
+	child_hop = packet->hop_count;
+	if (child_hop == HOP_COUNT_UNKNOWN) {
+		uint8_t router_hop = address_table_parent_hop(router);
+
+		if (router_hop == HOP_COUNT_UNKNOWN) {
+			LOG_WRN("NETID_REQUEST rejected: router hop unknown");
+			return;
+		}
+		child_hop = (uint8_t)(router_hop + 1U);
+	}
+
+	LOG_INF(
+		"Root receives NETID_REQUEST from %u:%u; allocating child "
+		"network",
+		(unsigned int)ADDRESS_NETWORK(router),
+		(unsigned int)ADDRESS_NODE(router)
+	);
+
+	ret = netid_table_allocate(
+		router,
+		join_nonce,
+		packet->sequence,
+		frame->mac_source,
+		child_hop,
+		&record
+	);
+	if (ret) {
+		LOG_ERR("NETID_REQUEST failed: cannot allocate (%d)", ret);
+		return;
+	}
+
+	(void)send_netid_response_for_record(
+		record,
+		packet->sequence,
+		router
+	);
+#else
+	ARG_UNUSED(frame);
+	LOG_INF("NETID_REQUEST ignored (not root)");
+#endif
 }
 
 
+/*
+ * NETID_RESPONSE: root → member. Member becomes a router and
+ * completes the pending joiner with JOIN_RESPONSE (N:254).
+ */
 static void handle_netid_response(
 	const struct oz_packet *packet,
 	const struct received_frame *frame)
@@ -3776,30 +4851,85 @@ static void handle_netid_response(
 	print_packet("NETID_RESPONSE RX", packet);
 
 	LOG_INF(
-		"NETID_RESPONSE seq=%u from %u:%u assigned_hint=%u:%u (multi-net reserved; not implemented)",
+		"NETID_RESPONSE seq=%u from %u:%u cluster_head=%u:%u nonce=%u",
 		(unsigned int)packet->sequence,
 		(unsigned int)ADDRESS_NETWORK(packet->source_id),
 		(unsigned int)ADDRESS_NODE(packet->source_id),
 		(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
+		(unsigned int)ADDRESS_NODE(packet->assigned_id),
+		(unsigned int)(uint16_t)packet->value
+	);
+
+#if NODE_ROLE == ROLE_JOINING
+	uint16_t join_nonce = (uint16_t)packet->value;
+
+	if ((current_state != NODE_REGISTERED) || is_cluster_head) {
+		LOG_INF(
+			"NETID_RESPONSE ignored (state=%s cluster_head=%d)",
+			node_state_name(current_state),
+			(int)is_cluster_head
+		);
+		return;
+	}
+
+	if (!pending_cluster.active) {
+		LOG_WRN("NETID_RESPONSE ignored: no pending cluster join");
+		return;
+	}
+
+	if (join_nonce != pending_cluster.join_nonce) {
+		LOG_WRN(
+			"NETID_RESPONSE nonce=%u ignored (expected %u)",
+			(unsigned int)join_nonce,
+			(unsigned int)pending_cluster.join_nonce
+		);
+		return;
+	}
+
+	if (!address_is_cluster_head_addr(packet->assigned_id)) {
+		LOG_ERR(
+			"NETID_RESPONSE has invalid cluster head 0x%04X",
+			(unsigned int)packet->assigned_id
+		);
+		return;
+	}
+
+	pending_cluster.granted_cluster_head = packet->assigned_id;
+	pending_cluster.grant_ready = true;
+	if (packet->hop_count != HOP_COUNT_UNKNOWN) {
+		pending_cluster.proposed_hop = packet->hop_count;
+	}
+
+	is_router = true;
+
+	LOG_INF(
+		"Node initiating NETID_REQUEST receives NETID_RESPONSE; "
+		"becomes ROUTER for cluster head %u:%u",
+		(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
 		(unsigned int)ADDRESS_NODE(packet->assigned_id)
 	);
+
+	(void)send_cluster_join_response();
+#else
+	LOG_INF("NETID_RESPONSE ignored (not joining)");
+#endif
 }
 
 
 /*
  * Indexed by (message_type - MSG_TYPE_FIRST).
- * Every assignment type 1–8 has a handler; join / DATA /
- * NETID bodies still evolve in later milestones.
+ * Assignment types 1–8 plus JOIN_ACTIVE_CONFIRM (9) for Q6.
  */
 static const message_handler_t message_handlers[MSG_HANDLER_COUNT] = {
-	[MSG_TYPE_PROBE            - MSG_TYPE_FIRST] = handle_probe,
-	[MSG_TYPE_HEARTBEAT        - MSG_TYPE_FIRST] = handle_heartbeat,
-	[MSG_TYPE_JOIN_REQUEST     - MSG_TYPE_FIRST] = handle_join_request,
-	[MSG_TYPE_JOIN_RESPONSE    - MSG_TYPE_FIRST] = handle_join_response,
-	[MSG_TYPE_JOIN_ACKNOWLEDGE - MSG_TYPE_FIRST] = handle_join_acknowledge,
-	[MSG_TYPE_DATA             - MSG_TYPE_FIRST] = handle_data,
-	[MSG_TYPE_NETID_REQUEST    - MSG_TYPE_FIRST] = handle_netid_request,
-	[MSG_TYPE_NETID_RESPONSE   - MSG_TYPE_FIRST] = handle_netid_response,
+	[MSG_TYPE_PROBE               - MSG_TYPE_FIRST] = handle_probe,
+	[MSG_TYPE_HEARTBEAT           - MSG_TYPE_FIRST] = handle_heartbeat,
+	[MSG_TYPE_JOIN_REQUEST        - MSG_TYPE_FIRST] = handle_join_request,
+	[MSG_TYPE_JOIN_RESPONSE       - MSG_TYPE_FIRST] = handle_join_response,
+	[MSG_TYPE_JOIN_ACKNOWLEDGE    - MSG_TYPE_FIRST] = handle_join_acknowledge,
+	[MSG_TYPE_DATA                - MSG_TYPE_FIRST] = handle_data,
+	[MSG_TYPE_NETID_REQUEST       - MSG_TYPE_FIRST] = handle_netid_request,
+	[MSG_TYPE_NETID_RESPONSE      - MSG_TYPE_FIRST] = handle_netid_response,
+	[MSG_TYPE_JOIN_ACTIVE_CONFIRM - MSG_TYPE_FIRST] = handle_join_active_confirm,
 };
 
 
@@ -3924,8 +5054,9 @@ static void process_frame(const struct received_frame *frame)
  *
  * PROBING: broadcast PROBE, collect HEARTBEATs, select parent.
  * WAITING_FOR_JOIN_RESPONSE: JOIN_REQUEST / timeout / retry.
- * REGISTERED: 1 Hz DATA toward parent + forward child DATA;
- *             also answers probes as a registered node.
+ * REGISTERED: JOIN_ACK confirm retries until ACTIVE; then 1 Hz
+ *             DATA toward parent + forward child DATA; also
+ *             answers probes as a registered node.
  * ========================================================= */
 
 #if NODE_ROLE == ROLE_JOINING
@@ -4060,6 +5191,11 @@ static void run_probe_sender(void)
 				join_response_timeout();
 			}
 		} else if (current_state == NODE_REGISTERED) {
+			if (join_ack_awaiting_confirm &&
+			    (k_timer_status_get(&join_timer) > 0)) {
+				join_ack_confirm_timeout();
+			}
+
 			if (data_collection_active &&
 			    (k_timer_status_get(&data_timer) > 0)) {
 				data_timer_expired();
@@ -4450,8 +5586,15 @@ int main(void)
 		(unsigned int)ROOT_ADDRESS
 	);
 
+#if NODE_ROLE == ROLE_ROOT
 	LOG_INF(
-		"Assignable : %u:%u .. %u:%u",
+		"Root cap   : %u ACTIVE members in network 1 (Test 9)",
+		(unsigned int)ROOT_MAX_DIRECT_CHILDREN
+	);
+#endif
+
+	LOG_INF(
+		"Assignable : %u:%u .. %u:%u (+ child cluster heads N:254)",
 		(unsigned int)ADDRESS_NETWORK(ADDRESS_FIRST_ASSIGNABLE),
 		(unsigned int)ADDRESS_NODE(ADDRESS_FIRST_ASSIGNABLE),
 		(unsigned int)ADDRESS_NETWORK(ADDRESS_LAST_ASSIGNABLE),

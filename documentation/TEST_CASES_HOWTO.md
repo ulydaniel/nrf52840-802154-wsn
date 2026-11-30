@@ -13,7 +13,7 @@ This guide shows how to run each required hardware test, what RTT logs prove a p
 
 | Item | Notes |
 |------|--------|
-| Boards | At least **1 root + 3 joining** nRF52840 (`OzturkLab/nrf52840`) for Tests 2–3; **1 root + 2 joining** minimum for Test 8 multi-hop |
+| Boards | At least **1 root + 3 joining** nRF52840 (`OzturkLab/nrf52840`) for Tests 2–3 and **Test 9**; **1 root + 2 joining** minimum for Test 8 multi-hop |
 | Debugger / RTT | SEGGER J-Link RTT Viewer (or equivalent). Logs are **RTT**, not UART |
 | Same radio config | All boards: `IEEE802154_CHANNEL` (default **11**) and `IEEE802154_PAN_ID` (`0x1234`) |
 | Host PC (optional) | `python Host/milestone_sim.py` for logic dry-runs; `Host/nrf802154_serial_sniffer.py` for captures |
@@ -455,6 +455,67 @@ Join completes with hop-preferring selection on a desk, so B will usually pick t
 
 ---
 
+### Test 9 — Multihop cluster tree: new child network via NETID
+
+**Goal:** When the root network is full (`ROOT_MAX_DIRECT_CHILDREN` = **2** ACTIVE members), a late joiner attaches under a member; that member runs `NETID_REQUEST` / `NETID_RESPONSE` with the root; the joiner becomes a **cluster head** (`N:254`) and the member becomes a **router**.
+
+**Design doc:** `documentation/CLUSTER_TREE_MULTIHOP.md`  
+**Assignment:** §10 / §12.2 / §13 Test 9
+
+**Boards:** 1 root + **3** joining (A, B = root-network members; C = late joiner / future cluster head)
+
+**Setup**
+
+1. Confirm in `src/main.c`:
+
+   ```c
+   #define ROOT_MAX_DIRECT_CHILDREN  2
+   #define TEST8_FORCE_NON_ROOT_PARENT  0   /* must be 0 for Test 9 */
+   ```
+
+2. Flash Board R: `ROLE_ROOT`. Boot log should show `Root cap : 2 ACTIVE members…`.
+3. Flash Boards A and B: `ROLE_JOINING`. Power **root + A + B** first.
+4. Wait until both are **ACTIVE** in network 1 (typically `1:1` and `1:2`). On root, look for:
+
+   ```text
+   Address 1:1 marked ACTIVE …
+   Address 1:2 marked ACTIVE …
+   Root network at capacity (2 ACTIVE); suppressing HEARTBEAT …
+   ```
+
+5. Flash / reset Board C (`ROLE_JOINING`) while R, A, and B stay up.
+
+**Expected progression (§12.2)**
+
+| Step | Who | Log evidence |
+|------|-----|----------------|
+| 1 | C | `PROBE TX` / unregistered probe |
+| 2 | A or B (not root, not cluster head) | `HEARTBEAT TX` (root should log `PROBE … ignored (root at capacity…)`) |
+| 3 | C | `Parent selected 1:n …` then `JOIN_REQUEST … dest=1:n` (parent, **not** root) |
+| 4 | A or B | `JOIN_REQUEST RX` → `NETID_REQUEST TX` |
+| 5 | Root | `NETID_REQUEST RX` / `Root receives NETID_REQUEST…` |
+| 6 | Root | `NETID_RESPONSE TX` / `Allocated network ID 2 cluster head 2:254…` |
+| 7 | A or B | `NETID_RESPONSE RX` → `becomes ROUTER` → `Cluster JOIN_RESPONSE … 2:254` |
+| 8 | C | `JOIN_RESPONSE RX` → `becomes CLUSTER HEAD (2:254)` → `JOIN_ACKNOWLEDGE` |
+| 9 | Root | `Cluster head 2:254 marked ACTIVE` → `JOIN_ACTIVE_CONFIRM` |
+| 10 | C | `ACTIVE confirmed` → `DATA TX` toward router parent |
+
+**Pass when**
+
+- Root suppressed HEARTBEAT (and new network-1 joins) after two ACTIVE members.
+- A member (not root) answered C’s PROBE and initiated `NETID_REQUEST`.
+- Root granted a new network ID; C installed as cluster head (`2:254` on the first spawn).
+- The sponsoring member logged that it became a **router**.
+- Optional: C’s DATA reaches the root via the router (`DATA forwarded` / `DATA collected origin=2:254`).
+
+**Notes**
+
+- Keep `TEST8_FORCE_NON_ROOT_PARENT` at **0**. That hook forces same-network join via the root and bypasses the cluster NETID path.
+- If C still selects the root, confirm A/B are ACTIVE and root capacity logs appeared; reset C after capacity is reached.
+- Test 2 (three unique addresses) still passes: the third node may become `2:254` once the root is full — addresses remain unique.
+
+---
+
 ## 5. Suggested run order (lab day)
 
 1. **Test 6** (joiner alone) — quick negative case.  
@@ -463,7 +524,8 @@ Join completes with hop-preferring selection on a desk, so B will usually pick t
 4. **Test 3** — simultaneous power-on of two joiners.  
 5. **Test 4 + 5** — lose response / show retransmit + duplicate nonce handling.  
 6. **Test 7** — sim M7 + optional one-shot bad frame.  
-7. **Test 8** — rearrange RF for multi-hop DATA.
+7. **Test 8** — rearrange RF for multi-hop DATA.  
+8. **Test 9** — fill root to 2 ACTIVE members, then form a child cluster via NETID.
 
 Keep Wireshark / serial sniffer captures alongside RTT for the deliverable (§14).
 
@@ -498,6 +560,9 @@ Mark checklist items in `ASSIGNMENT_CHECKLIST.md` §9 when each test has saved e
 | Two boards same address | Should not happen; check you did not flash two roots; capture nonce/alloc logs |
 | No RTT | Attach J-Link RTT Viewer before/at reset; buffer is small |
 | `JOIN_REQUEST rejected: parent … not root/active` | Parent not yet ACTIVE; wait for first joiner ACK before second joins through it |
+| Test 9: C still joins as `1:3` | Root not yet at 2 ACTIVE, or `TEST8_FORCE_NON_ROOT_PARENT` is 1 |
+| Test 9: no `NETID_REQUEST` | C’s `JOIN_REQUEST` still addressed to root; confirm parent is a member and flag is 0 |
+| Test 9: member ignores `JOIN_REQUEST` | Member not ACTIVE yet (`join_ack_awaiting_confirm`) or is already a cluster head |
 
 ---
 
@@ -511,3 +576,4 @@ Mark checklist items in `ASSIGNMENT_CHECKLIST.md` §9 when each test has saved e
 | 6 | `probe_timer_expired`, `run_probe_sender` (no HEARTBEAT → no join) |
 | 7 | `deserialize_packet`, `process_frame` |
 | 8 | `send_sensor_data`, `forward_data_to_parent`, `root_collect_data` / `handle_data` |
+| 9 | `ROOT_MAX_DIRECT_CHILDREN`, `node_can_reply_heartbeat`, `handle_join_request` (member), `handle_netid_request`, `handle_netid_response`, `send_cluster_join_response` |

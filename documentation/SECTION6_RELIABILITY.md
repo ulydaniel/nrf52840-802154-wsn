@@ -24,7 +24,9 @@ Loss and duplication are normal on IEEE 802.15.4. The application must:
 PROBE timeout        → retransmit PROBE (K backoff)
 JOIN_RESPONSE timeout → retransmit JOIN_REQUEST (≤3), else revert → PROBING
 JOIN_ACK timeout     → root releases pending address
+JOIN_ACK (joiner)    → retransmit until JOIN_ACTIVE_CONFIRM (≤4), else revert
 Duplicate REQUEST    → retransmit original JOIN_RESPONSE (same 1:n)
+Duplicate ACK (ACTIVE) → retransmit JOIN_ACTIVE_CONFIRM
 Bad sig / version    → ignore + log
 ```
 
@@ -37,6 +39,7 @@ Bad sig / version    → ignore + log
 | Waiting for heartbeat → retransmit PROBE after timeout | Done | `probe_timer_expired()` |
 | Waiting for join response → retransmit JOIN_REQUEST **or** back to unregistered + PROBE | Done | `join_response_timeout()` |
 | Waiting for join ACK → release pending address on timeout | Done | `address_table_check_timeouts()` |
+| Joiner ACK retry until ACTIVE confirmed (Q6) | Done | `start_join_ack_confirm()` / `JOIN_ACTIVE_CONFIRM` |
 | Duplicate JOIN_REQUEST → do not allocate a second address | Done | `handle_join_request()` + nonce lookup |
 | Invalid packet (bad signature / version) → ignore + diagnostic log | Done | `process_frame()` + `deserialize_packet()` |
 | Every control message includes a sequence number | Done | `build_packet(..., sequence)` |
@@ -56,6 +59,8 @@ Bad sig / version    → ignore + log
 #define JOIN_RESPONSE_TIMEOUT_SECONDS    5
 #define JOIN_REQUEST_MAX_RETRIES         3
 #define JOIN_ACK_PENDING_TIMEOUT_SECONDS 10
+#define JOIN_ACK_RETRY_INTERVAL_SECONDS  2
+#define JOIN_ACK_MAX_RETRIES             4
 ```
 
 | Symbol | Role |
@@ -64,6 +69,8 @@ Bad sig / version    → ignore + log
 | `JOIN_RESPONSE_TIMEOUT_SECONDS` | How long the joiner waits for `JOIN_RESPONSE` |
 | `JOIN_REQUEST_MAX_RETRIES` | Retransmits before `node_revert_to_unregistered()` |
 | `JOIN_ACK_PENDING_TIMEOUT_SECONDS` | Root releases pending `1:n` if ACK never arrives |
+| `JOIN_ACK_RETRY_INTERVAL_SECONDS` | Joiner retransmit period while awaiting `JOIN_ACTIVE_CONFIRM` |
+| `JOIN_ACK_MAX_RETRIES` | Joiner give-up → revert / PROBE (aligned under the 10 s pending lease) |
 
 Zephyr one-shot timers used: `probe_timer`, `selection_timer`, `join_timer`, `data_timer`.
 
@@ -154,12 +161,12 @@ Initial TX failure in `start_join_with_parent()` already reverts to PROBING; tha
 
 ---
 
-## 6. Waiting for join ACK → release pending address
+## 6. Waiting for join ACK → release pending address (+ joiner retry)
 
-**Role:** `ROLE_ROOT` only  
-**Functions:** `address_table_allocate()`, `address_table_check_timeouts()`, `address_table_release()`, `handle_join_acknowledge()`
+**Roles:** root pending lease + joiner ACK confirm (Q6)  
+**Functions:** `address_table_*`, `handle_join_acknowledge()`, `send_join_active_confirm()`, `start_join_ack_confirm()`, `join_ack_confirm_timeout()`, `handle_join_active_confirm()`
 
-### Lifecycle
+### Root lifecycle
 
 ```text
 JOIN_REQUEST (new nonce)
@@ -169,6 +176,10 @@ JOIN_REQUEST (new nonce)
 
 JOIN_ACKNOWLEDGE (matching assigned)
     → pending=false, active=true
+    → JOIN_ACTIVE_CONFIRM TX to 1:n
+
+Duplicate JOIN_ACKNOWLEDGE while already ACTIVE
+    → retransmit JOIN_ACTIVE_CONFIRM (idempotent)
 
 deadline passed with pending still set
     → LOG "JOIN_ACK timeout ... releasing"
@@ -178,6 +189,24 @@ deadline passed with pending still set
 `run_probe_receiver()` calls `address_table_check_timeouts()` on every loop iteration so pending rows cannot leak forever if ACK is lost.
 
 Duplicate REQUEST while still pending **refreshes** `pending_deadline_ms` and retransmits the same `JOIN_RESPONSE` (see §7).
+
+### Joiner lifecycle (explicit ACK retry)
+
+```text
+JOIN_RESPONSE accepted
+    → REGISTERED + set_local_address(1:n)
+    → join_ack_awaiting_confirm = true (DATA blocked)
+    → JOIN_ACKNOWLEDGE TX + join_timer (2 s)
+
+JOIN_ACTIVE_CONFIRM (matching assigned + sequence)
+    → clear ack wait → start_data_collection()
+
+join_timer expires
+    → retries ≤ 4 → retransmit same JOIN_ACKNOWLEDGE
+    → retries > 4 → revert → PROBING (avoid holding a freed 1:n)
+```
+
+Full change writeup: `JOIN_ACK_RETRY.md`.
 
 ---
 
@@ -255,6 +284,7 @@ All TX builders call `build_packet(..., sequence)`, which writes the 16-bit litt
 | JOIN_REQUEST | `join_request_sequence` (stable across retries) |
 | JOIN_RESPONSE | Echoes request sequence |
 | JOIN_ACKNOWLEDGE | Echoes response / request sequence |
+| JOIN_ACTIVE_CONFIRM | Echoes JOIN_ACKNOWLEDGE sequence |
 | DATA | `data_tx_sequence++` |
 
 Receivers use sequences for matching (join), gap tracking (PROBE / HEARTBEAT / DATA), and duplicate rejection.

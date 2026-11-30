@@ -113,8 +113,8 @@ Assignment numbering (aligned in code; `PROTOCOL_VERSION` **2**, 17-byte common 
 | JOIN_RESPONSE | 4 | [x] `handle_join_response` (joiner registers + ACK) |
 | JOIN_ACKNOWLEDGE | 5 | [x] `handle_join_acknowledge` (root marks active) |
 | DATA | 6 | [x] `handle_data` (decode/log; generate/forward later) |
-| NETIDREQ | 7 | [x] `handle_netid_request` (reserved multi-net) |
-| NETIDRESP | 8 | [x] `handle_netid_response` (reserved multi-net) |
+| NETIDREQ | 7 | [x] `handle_netid_request` (cluster-tree grant) |
+| NETIDRESP | 8 | [x] `handle_netid_response` (member → router + JOIN_RESPONSE) |
 
 Checklist:
 
@@ -124,8 +124,8 @@ Checklist:
 - [x] JOIN_RESPONSE handler
 - [x] JOIN_ACKNOWLEDGE handler
 - [x] DATA handler (generation / forwarding still §4 / M6)
-- [x] NETIDREQ handler (reserved; logs only)
-- [x] NETIDRESP handler (reserved; logs only)
+- [x] NETIDREQ handler (root allocates child network ID)
+- [x] NETIDRESP handler (member becomes router; completes cluster join)
 - [x] Same serialize/deserialize format used consistently (`serialize_packet` / `deserialize_packet`)
 - [x] Document final packet format (common header + type-specific fields/body) — see `SECTION3_MESSAGE_TYPES.md`
 
@@ -219,6 +219,19 @@ Then (registered): periodic **DATA** toward root.
 - [x] Send / forward toward root (via parent) (`send_sensor_data` / `forward_data_to_parent`)
 - [x] Root records and reports **missing** sensor data packets (`root_collect_data`)
 - [x] Child DATA reaches root through parent (multi-hop when needed; origin `source_id` preserved)
+
+### 4.8 Multihop cluster tree / child networks (assignment §10)
+
+**Doc:** `documentation/CLUSTER_TREE_MULTIHOP.md` · **How-to:** `TEST_CASES_HOWTO.md` Test 9
+
+- [x] Root capacity gate (`ROOT_MAX_DIRECT_CHILDREN` = 2 ACTIVE in network 1)
+- [x] Root suppresses HEARTBEAT when at capacity (late joiners select members)
+- [x] Root ignores new network-1 `JOIN_REQUEST` allocations when at capacity
+- [x] Member nominated as parent sends `NETID_REQUEST` to root
+- [x] Root `NETID_RESPONSE` grants next free network ID / cluster head `N:254`
+- [x] Joiner becomes **cluster head**; sponsoring member becomes **router**
+- [x] Cluster-head `JOIN_ACK` / `JOIN_ACTIVE_CONFIRM` via root `netid_table`
+- [x] Idempotent duplicate `NETID_REQUEST` (same join nonce → same grant)
 
 ---
 
@@ -319,13 +332,14 @@ Logs should clearly show when relevant:
 - [ ] **Test 6:** No root — node continues probing and does not become registered
 - [ ] **Test 7:** Invalid packet — bad signature or version ignored
 - [ ] **Test 8:** Data forwarding — child DATA reaches root through parent
+- [ ] **Test 9:** New cluster formed via NETID when root is at capacity (2 ACTIVE)
 
 ---
 
 ## 10. Required deliverables (§14)
 
-- [~] Modified C source code *(in progress; join/tree not done)*
-- [~] Protocol description and message-format table *(§3 doc done; full protocol writeup later)*
+- [~] Modified C source code *(join/tree + cluster NETID path in `main.c`; hardware evidence still open)*
+- [~] Protocol description and message-format table *(§3 doc done; cluster tree in `CLUSTER_TREE_MULTIHOP.md`)*
 - [~] Node state-machine diagram *(§2 FSM doc; formal diagram later)*
 - [ ] Address-allocation explanation
 - [ ] Test results with serial-log evidence
@@ -343,7 +357,7 @@ Logs should clearly show when relevant:
 - [ ] 5. How should a node rejoin after losing contact with its parent?
 - [ ] 6. What happens if the join acknowledgment is lost?
 - [ ] 7. Should registered nodes respond to probes, transmit periodic heartbeats, or both?
-- [ ] 8. How could the protocol support multiple network IDs?
+- [~] 8. How could the protocol support multiple network IDs? *(answered in `DESIGN_QUESTIONS.md`; implemented — see `CLUSTER_TREE_MULTIHOP.md` / Test 9)*
 - [ ] 9. How can the tree detect a failed parent?
 - [ ] 10. What security problems exist in this joining protocol?
 

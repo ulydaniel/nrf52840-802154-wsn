@@ -30,10 +30,11 @@ Aligned with the assignment PDF (no remapping):
 | `HEARTBEAT` | 2 | `handle_heartbeat` | Probing joiner accepts matching reply |
 | `JOIN_REQUEST` | 3 | `handle_join_request` | Root allocates / retransmits (`SECTION4`) |
 | `JOIN_RESPONSE` | 4 | `handle_join_response` | Joiner registers + ACK (`SECTION4`) |
-| `JOIN_ACKNOWLEDGE` | 5 | `handle_join_acknowledge` | Root marks active (`SECTION4`) |
+| `JOIN_ACKNOWLEDGE` | 5 | `handle_join_acknowledge` | Root marks ACTIVE + sends confirm (`JOIN_ACK_RETRY.md`) |
 | `DATA` | 6 | `handle_data` | 1 Hz TX / parent forward / root collect (`SECTION4`) |
-| `NETIDREQ` | 7 | `handle_netid_request` | Reserved (multi-net) |
-| `NETIDRESP` | 8 | `handle_netid_response` | Reserved (multi-net) |
+| `NETIDREQ` | 7 | `handle_netid_request` | Cluster-tree network ID request |
+| `NETIDRESP` | 8 | `handle_netid_response` | Cluster-tree network ID grant |
+| `JOIN_ACTIVE_CONFIRM` | 9 | `handle_join_active_confirm` | Joiner stops ACK retries, starts DATA (Q6) |
 
 ```c
 #define MSG_TYPE_PROBE              1
@@ -44,9 +45,10 @@ Aligned with the assignment PDF (no remapping):
 #define MSG_TYPE_DATA               6
 #define MSG_TYPE_NETID_REQUEST      7
 #define MSG_TYPE_NETID_RESPONSE     8
+#define MSG_TYPE_JOIN_ACTIVE_CONFIRM 9
 ```
 
-`message_handlers[]` is indexed by `(type - MSG_TYPE_FIRST)`. There are **no NULL slots** for types 1–8.
+`message_handlers[]` is indexed by `(type - MSG_TYPE_FIRST)`. There are **no NULL slots** for types 1–9.
 
 ---
 
@@ -57,7 +59,7 @@ Aligned with the assignment PDF (no remapping):
 ```text
 Byte  0-1   Signature "OZ"
 Byte  2     Protocol version (= 2)
-Byte  3     Message type (1..8)
+Byte  3     Message type (1..9)
 Byte  4-5   Source address
 Byte  6-7   Destination address
 Byte  8-9   Parent address
@@ -93,8 +95,10 @@ struct oz_packet {
 | JOIN_REQUEST | join nonce | selected parent | unused | proposed child hop | request seq |
 | JOIN_RESPONSE | optional status | parent to install | **granted address** | child hop | response seq |
 | JOIN_ACKNOWLEDGE | unused | installed parent | accepted address | installed hop | ack seq |
+| JOIN_ACTIVE_CONFIRM | unused | table parent | ACTIVE address | table hop | echoes ACK seq |
 | DATA | sensor reading | originator's tree parent (preserved on forward) | unused | sender hop | data seq |
-| NETIDREQ/RESP | TBD | TBD | hint / unused | TBD | seq |
+| NETIDREQ | joiner nonce | router (member) | unused | proposed child hop | member seq |
+| NETIDRESP | echo nonce | router | **granted `N:254`** | child hop | echo req seq |
 
 ### Optional bodies
 
@@ -141,9 +145,10 @@ RX frame
 | `handle_heartbeat` | Only meaningful in `PROBING` today |
 | `handle_join_request` | Root `REGISTERED` logs; allocation later |
 | `handle_join_response` | Joiner in `PROBING` / `WAITING_FOR_JOIN_RESPONSE` logs |
-| `handle_join_acknowledge` | Root `REGISTERED` logs |
-| `handle_data` | Root logs collection TBD; registered non-root logs forward TBD |
-| `handle_netid_*` | Reserved multi-net; log only |
+| `handle_join_acknowledge` | Root marks ACTIVE + `JOIN_ACTIVE_CONFIRM` |
+| `handle_join_active_confirm` | Joiner ends ACK retries; starts DATA |
+| `handle_data` | Root collect / registered non-root forward |
+| `handle_netid_*` | Cluster tree: root grants network ID; member becomes router (see `CLUSTER_TREE_MULTIHOP.md`) |
 
 `print_packet()` now logs **Parent**, **Assigned**, and **Hop Count** in addition to source / destination / value / sequence — matching demo log requirements in checklist §8.
 
@@ -177,7 +182,7 @@ Both boards in a demo must run this firmware revision; mixed v1/v2 peers will dr
 
 ## 8. Still not done (later checklist sections)
 
-- Multi-network NETIDREQ / NETIDRESP behavior
+- Further members inside a child network (`N:1..N:253` allocation by cluster head)
 
 Join TX/RX, FSM registration, and DATA collection are documented in `SECTION4_PROTOCOL_FLOW.md`.
 

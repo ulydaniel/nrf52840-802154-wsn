@@ -1,0 +1,22 @@
+10- Multi Hop Cluster Tree – Creating child networks
+Establish a multihop cluster three by adding a new cluster to the root network. This was discussed in detail in
+the lectures and explained in the network ID reeust and Network ID response packets above. The test case 9
+will be used for testing this formation.
+
+12.2 Demonstrate addition of a new cluster to the network. The serial output should clearly show
+progression of the following.
+Unregistered node send a probe
+A registered node (but not root or a cluster head) respond with a heartbeat
+Unregistered node responds with a Join request
+Registered node initiates a network ID request
+Root receives Network ID request
+Root responds with Network ID response
+Node initiating the NetworkID request receives the Network ID response
+Node initiating the Join Request is assigned a new network ID and becomes a cluster.
+Node initiating the Network ID request becomes a router
+
+
+9. Test 9: A new cluster will be formed. This can be tested by limiting the number of nodes that can join the
+root ( the root should not respond to join requests if more two nodes already joined its network) , if the root
+does not respond with a heartbeat, one of the member nodes will respond with a heartbeat , thus allowing us
+to test the multihop network formation.
