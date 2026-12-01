@@ -34,7 +34,9 @@
  *      (joiner retries JOIN_ACK until confirm; then 1 Hz DATA)
  *
  *      Cluster tree (assignment §10 / Test 9):
- *      Root network 1 admits ROOT_MAX_DIRECT_CHILDREN ACTIVE members.
+ *      Root network 1 admits ROOT_MAX_DIRECT_CHILDREN members
+ *      (ACTIVE or PENDING — pending reserves a slot so concurrent
+ *      JOIN_REQUESTs cannot overshoot the cap before ACK).
  *      When full, root stops HEARTBEAT / new JOIN_REQUEST handling.
  *      A late joiner selects a member; that member sends NETID_REQUEST;
  *      root grants a child network via NETID_RESPONSE; the joiner
@@ -184,17 +186,19 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 /*
  * Test 9 / cluster-tree capacity (ROOT builds).
  *
- * Root network 1 accepts at most ROOT_MAX_DIRECT_CHILDREN ACTIVE
- * members. When full, the root suppresses HEARTBEAT replies and
- * ignores new JOIN_REQUEST allocations so a late joiner selects a
- * registered member, which opens a NETID_REQUEST / NETID_RESPONSE
- * exchange and forms a child cluster (see documentation/
- * CLUSTER_TREE_MULTIHOP.md).
+ * Root network 1 accepts at most ROOT_MAX_DIRECT_CHILDREN members.
+ * Both ACTIVE and PENDING address-table rows count: a pending
+ * allocation reserves capacity so two near-simultaneous JOIN_REQUESTs
+ * cannot both mint addresses before either ACK arrives.
+ * When full, the root suppresses HEARTBEAT replies and ignores new
+ * JOIN_REQUEST allocations so a late joiner selects a registered
+ * member, which opens a NETID_REQUEST / NETID_RESPONSE exchange and
+ * forms a child cluster (see documentation/CLUSTER_TREE_MULTIHOP.md).
  *
  * Keep at 2 for the graded Test 9 demo. Raise only for experiments
  * that need a larger root cluster without spawning child networks.
  */
-#define ROOT_MAX_DIRECT_CHILDREN  2
+#define ROOT_MAX_DIRECT_CHILDREN  1
 
 
 /* =========================================================
@@ -1107,6 +1111,10 @@ static bool node_can_send_probe(void)
 	return current_state == NODE_PROBING;
 }
 
+#if NODE_ROLE == ROLE_ROOT
+static bool root_network_at_capacity(void);
+#endif
+
 /*
  * Registered nodes answer PROBE with HEARTBEAT, except:
  *   - root at capacity (Test 9: force late joiners onto members)
@@ -1119,19 +1127,8 @@ static bool node_can_reply_heartbeat(void)
 	}
 
 #if NODE_ROLE == ROLE_ROOT
-	{
-		size_t active = 0;
-		size_t i;
-
-		for (i = 0; i < ADDRESS_TABLE_CAPACITY; i++) {
-			if (address_table[i].in_use && address_table[i].active) {
-				active++;
-			}
-		}
-
-		if (active >= ROOT_MAX_DIRECT_CHILDREN) {
-			return false;
-		}
+	if (root_network_at_capacity()) {
+		return false;
 	}
 #endif
 
@@ -2675,23 +2672,30 @@ static void address_table_check_timeouts(void)
 	}
 }
 
-static size_t address_table_count_active(void)
+/*
+ * Count root-network slots already taken: ACTIVE members plus
+ * PENDING join allocations. Pending must reserve capacity so
+ * concurrent JOIN_REQUESTs cannot exceed ROOT_MAX_DIRECT_CHILDREN
+ * before any ACK arrives.
+ */
+static size_t address_table_count_committed(void)
 {
 	size_t i;
-	size_t active = 0;
+	size_t committed = 0;
 
 	for (i = 0; i < ADDRESS_TABLE_CAPACITY; i++) {
-		if (address_table[i].in_use && address_table[i].active) {
-			active++;
+		if (address_table[i].in_use &&
+		    (address_table[i].active || address_table[i].pending)) {
+			committed++;
 		}
 	}
 
-	return active;
+	return committed;
 }
 
 static bool root_network_at_capacity(void)
 {
-	return address_table_count_active() >= ROOT_MAX_DIRECT_CHILDREN;
+	return address_table_count_committed() >= ROOT_MAX_DIRECT_CHILDREN;
 }
 
 static int netid_table_find_by_nonce(uint16_t join_nonce)
@@ -4195,7 +4199,7 @@ static void handle_join_request(
 	if (root_network_at_capacity()) {
 		LOG_WRN(
 			"JOIN_REQUEST ignored: root network at capacity "
-			"(%u ACTIVE); use member NETID / cluster path",
+			"(%u ACTIVE+PENDING); use member NETID / cluster path",
 			(unsigned int)ROOT_MAX_DIRECT_CHILDREN
 		);
 		return;
@@ -4559,7 +4563,7 @@ static void handle_join_acknowledge(
 
 		if (root_network_at_capacity()) {
 			LOG_WRN(
-				"Root network at capacity (%u ACTIVE); "
+				"Root network at capacity (%u ACTIVE+PENDING); "
 				"suppressing HEARTBEAT and new JOIN allocations "
 				"(Test 9 cluster path)",
 				(unsigned int)ROOT_MAX_DIRECT_CHILDREN
@@ -5661,7 +5665,7 @@ int main(void)
 
 #if NODE_ROLE == ROLE_ROOT
 	LOG_INF(
-		"Root cap   : %u ACTIVE members in network 1 (Test 9)",
+		"Root cap   : %u ACTIVE+PENDING members in network 1 (Test 9)",
 		(unsigned int)ROOT_MAX_DIRECT_CHILDREN
 	);
 #endif
