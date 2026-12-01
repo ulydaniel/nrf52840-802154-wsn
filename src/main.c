@@ -121,7 +121,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  * ROLE_JOINING  — starts unassigned; gets 1:1..1:253 via join
  */
 
-#define NODE_ROLE         ROLE_JOINING
+#define NODE_ROLE         ROLE_ROOT
 
 /*
  * Test 5 lab hook (ROOT builds only).
@@ -194,7 +194,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  * Keep at 2 for the graded Test 9 demo. Raise only for experiments
  * that need a larger root cluster without spawning child networks.
  */
-#define ROOT_MAX_DIRECT_CHILDREN  2
+#define ROOT_MAX_DIRECT_CHILDREN  1
 
 
 /* =========================================================
@@ -392,6 +392,8 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  *      JOIN_RESPONSE   assigned = address granted by root
  *                      parent   = parent the joiner should use
  *                      hop      = hop count for the new child
+ *                      value    = echoes join nonce (concurrent demux)
+ *                      sequence = echoes the JOIN_REQUEST sequence
  *      JOIN_ACKNOWLEDGE assigned = address the joiner accepted
  *                      parent   = parent the joiner installed
  *      JOIN_ACTIVE_CONFIRM assigned = address marked ACTIVE at root
@@ -2899,11 +2901,16 @@ static int send_join_response_for_record(
 	struct oz_packet response;
 	int ret;
 
+	/*
+	 * Echo join_nonce in value so concurrent 0xFFFE joiners that
+	 * share the same request sequence can still demux broadcast
+	 * JOIN_RESPONSE frames to the intended assignee.
+	 */
 	build_packet(
 		&response,
 		MSG_TYPE_JOIN_RESPONSE,
 		UNASSIGNED_ADDRESS,
-		0,
+		(int16_t)record->join_nonce,
 		request_sequence
 	);
 
@@ -3210,7 +3217,7 @@ static int send_cluster_join_response(void)
 		&response,
 		MSG_TYPE_JOIN_RESPONSE,
 		UNASSIGNED_ADDRESS,
-		0,
+		(int16_t)pending_cluster.join_nonce,
 		pending_cluster.request_sequence
 	);
 
@@ -3231,12 +3238,13 @@ static int send_cluster_join_response(void)
 
 	LOG_INF(
 		"Cluster JOIN_RESPONSE assigned %u:%u parent=%u:%u hop=%u "
-		"(joiner becomes CLUSTER HEAD; this node is ROUTER)",
+		"nonce=%u (joiner becomes CLUSTER HEAD; this node is ROUTER)",
 		(unsigned int)ADDRESS_NETWORK(pending_cluster.granted_cluster_head),
 		(unsigned int)ADDRESS_NODE(pending_cluster.granted_cluster_head),
 		(unsigned int)ADDRESS_NETWORK(local_address),
 		(unsigned int)ADDRESS_NODE(local_address),
-		(unsigned int)pending_cluster.proposed_hop
+		(unsigned int)pending_cluster.proposed_hop,
+		(unsigned int)pending_cluster.join_nonce
 	);
 
 	return 0;
@@ -4313,6 +4321,10 @@ static void handle_join_request(
 /*
  * JOIN_RESPONSE: joiner installs the assigned address, enters
  * REGISTERED, and starts JOIN_ACK retries until ACTIVE confirm.
+ *
+ * Match on echoed join nonce (primary) and request sequence. Nonce
+ * demux is required when concurrent joiners still share 0xFFFE and
+ * hear broadcast responses that may reuse the same sequence.
  */
 static void handle_join_response(
 	const struct oz_packet *packet,
@@ -4323,8 +4335,9 @@ static void handle_join_response(
 	print_packet("JOIN_RESPONSE RX", packet);
 
 	LOG_INF(
-		"JOIN_RESPONSE seq=%u assigned=%u:%u parent=%u:%u hop=%u",
+		"JOIN_RESPONSE seq=%u nonce=%u assigned=%u:%u parent=%u:%u hop=%u",
 		(unsigned int)packet->sequence,
+		(unsigned int)(uint16_t)packet->value,
 		(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
 		(unsigned int)ADDRESS_NODE(packet->assigned_id),
 		(unsigned int)ADDRESS_NETWORK(packet->parent_id),
@@ -4342,11 +4355,15 @@ static void handle_join_response(
 	}
 
 	if (!join_request_outstanding ||
-	    (packet->sequence != join_request_sequence)) {
+	    (packet->sequence != join_request_sequence) ||
+	    ((uint16_t)packet->value != join_request_nonce)) {
 		LOG_WRN(
-			"JOIN_RESPONSE seq=%u ignored (expected seq=%u)",
+			"JOIN_RESPONSE seq=%u nonce=%u ignored "
+			"(expected seq=%u nonce=%u)",
 			(unsigned int)packet->sequence,
-			(unsigned int)join_request_sequence
+			(unsigned int)(uint16_t)packet->value,
+			(unsigned int)join_request_sequence,
+			(unsigned int)join_request_nonce
 		);
 		return;
 	}
