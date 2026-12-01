@@ -194,7 +194,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  * Keep at 2 for the graded Test 9 demo. Raise only for experiments
  * that need a larger root cluster without spawning child networks.
  */
-#define ROOT_MAX_DIRECT_CHILDREN  1
+#define ROOT_MAX_DIRECT_CHILDREN  2
 
 
 /* =========================================================
@@ -396,9 +396,11 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  *                      sequence = echoes the JOIN_REQUEST sequence
  *      JOIN_ACKNOWLEDGE assigned = address the joiner accepted
  *                      parent   = parent the joiner installed
+ *                      value    = echoes join nonce (bind ACK to grant)
  *      JOIN_ACTIVE_CONFIRM assigned = address marked ACTIVE at root
  *                      parent   = parent recorded in the table
  *                      hop      = hop recorded in the table
+ *                      value    = echoes join nonce (confirm demux)
  *                      sequence = echoes JOIN_ACKNOWLEDGE sequence
  *      DATA            value    = sensor reading
  *                      hop      = hops remaining / sender hop
@@ -652,6 +654,7 @@ static uint8_t selected_parent_hop;
 static bool join_ack_awaiting_confirm;
 static uint8_t join_ack_retries;
 static uint16_t join_ack_sequence;
+static uint16_t join_ack_nonce;
 static uint16_t join_ack_assigned;
 static uint16_t join_ack_parent;
 static uint8_t join_ack_hop;
@@ -1166,6 +1169,7 @@ static void clear_join_ack_state(void)
 	join_ack_awaiting_confirm = false;
 	join_ack_retries = 0;
 	join_ack_sequence = 0;
+	join_ack_nonce = 0;
 	join_ack_assigned = UNASSIGNED_ADDRESS;
 	join_ack_parent = UNASSIGNED_ADDRESS;
 	join_ack_hop = HOP_COUNT_UNKNOWN;
@@ -2875,7 +2879,7 @@ static int send_join_active_confirm_netid(
 		&confirm,
 		MSG_TYPE_JOIN_ACTIVE_CONFIRM,
 		record->cluster_head,
-		0,
+		(int16_t)record->join_nonce,
 		sequence
 	);
 
@@ -2929,8 +2933,9 @@ static int send_join_response_for_record(
 }
 
 /*
- * Root → joiner: membership is ACTIVE. Echoes the ACK sequence so
- * the joiner can stop JOIN_ACK retries (Q6).
+ * Root → joiner: membership is ACTIVE. Echoes the ACK sequence and
+ * join nonce so the joiner can stop JOIN_ACK retries (Q6) and ignore
+ * a confirm meant for a concurrent peer with the same sequence.
  */
 static int send_join_active_confirm(
 	const struct address_record *record,
@@ -2943,7 +2948,7 @@ static int send_join_active_confirm(
 		&confirm,
 		MSG_TYPE_JOIN_ACTIVE_CONFIRM,
 		record->address,
-		0,
+		(int16_t)record->join_nonce,
 		sequence
 	);
 
@@ -3374,7 +3379,8 @@ static int send_join_acknowledge(
 	uint16_t assigned,
 	uint16_t parent,
 	uint8_t hop,
-	uint16_t sequence)
+	uint16_t sequence,
+	uint16_t join_nonce)
 {
 	struct oz_packet ack;
 	int ret;
@@ -3383,7 +3389,7 @@ static int send_join_acknowledge(
 		&ack,
 		MSG_TYPE_JOIN_ACKNOWLEDGE,
 		ROOT_ADDRESS,
-		0,
+		(int16_t)join_nonce,
 		sequence
 	);
 
@@ -3405,21 +3411,31 @@ static int send_join_acknowledge(
  * Begin / continue the JOIN_ACK → ACTIVE confirm handshake.
  * First call sends ACK immediately; timeouts retransmit until
  * JOIN_ACTIVE_CONFIRM or JOIN_ACK_MAX_RETRIES (Q6).
+ * join_nonce is retained because clear_join_request_state() already
+ * cleared join_request_nonce when entering REGISTERED.
  */
 static void start_join_ack_confirm(
 	uint16_t assigned,
 	uint16_t parent,
 	uint8_t hop,
-	uint16_t sequence)
+	uint16_t sequence,
+	uint16_t join_nonce)
 {
 	join_ack_awaiting_confirm = true;
 	join_ack_retries = 0;
 	join_ack_sequence = sequence;
+	join_ack_nonce = join_nonce;
 	join_ack_assigned = assigned;
 	join_ack_parent = parent;
 	join_ack_hop = hop;
 
-	(void)send_join_acknowledge(assigned, parent, hop, sequence);
+	(void)send_join_acknowledge(
+		assigned,
+		parent,
+		hop,
+		sequence,
+		join_nonce
+	);
 
 	k_timer_start(
 		&join_timer,
@@ -3428,9 +3444,11 @@ static void start_join_ack_confirm(
 	);
 
 	LOG_INF(
-		"JOIN_ACK confirm wait started for %u:%u (interval=%u s, max_retries=%u)",
+		"JOIN_ACK confirm wait started for %u:%u nonce=%u "
+		"(interval=%u s, max_retries=%u)",
 		(unsigned int)ADDRESS_NETWORK(assigned),
 		(unsigned int)ADDRESS_NODE(assigned),
+		(unsigned int)join_nonce,
 		(unsigned int)JOIN_ACK_RETRY_INTERVAL_SECONDS,
 		(unsigned int)JOIN_ACK_MAX_RETRIES
 	);
@@ -3473,7 +3491,8 @@ static void join_ack_confirm_timeout(void)
 		    join_ack_assigned,
 		    join_ack_parent,
 		    join_ack_hop,
-		    join_ack_sequence)) {
+		    join_ack_sequence,
+		    join_ack_nonce)) {
 		LOG_ERR(
 			"JOIN_ACKNOWLEDGE retransmit failed; restarting ACK timer"
 		);
@@ -4408,7 +4427,8 @@ static void handle_join_response(
 		packet->assigned_id,
 		packet->parent_id,
 		packet->hop_count,
-		packet->sequence
+		packet->sequence,
+		(uint16_t)packet->value
 	);
 
 	LOG_INF(
@@ -4431,6 +4451,7 @@ static void handle_join_response(
  * JOIN_ACKNOWLEDGE: root marks the pending allocation ACTIVE and
  * replies with JOIN_ACTIVE_CONFIRM. Duplicate ACKs for an already
  * ACTIVE row retransmit the confirm (lost-confirm recovery).
+ * Echoed join nonce must match the table row for that assigned_id.
  */
 static void handle_join_acknowledge(
 	const struct oz_packet *packet,
@@ -4439,8 +4460,9 @@ static void handle_join_acknowledge(
 	print_packet("JOIN_ACKNOWLEDGE RX", packet);
 
 	LOG_INF(
-		"JOIN_ACKNOWLEDGE seq=%u assigned=%u:%u parent=%u:%u hop=%u",
+		"JOIN_ACKNOWLEDGE seq=%u nonce=%u assigned=%u:%u parent=%u:%u hop=%u",
 		(unsigned int)packet->sequence,
+		(unsigned int)(uint16_t)packet->value,
 		(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
 		(unsigned int)ADDRESS_NODE(packet->assigned_id),
 		(unsigned int)ADDRESS_NETWORK(packet->parent_id),
@@ -4451,6 +4473,7 @@ static void handle_join_acknowledge(
 #if NODE_ROLE == ROLE_ROOT
 	int idx;
 	bool already_active;
+	uint16_t ack_nonce = (uint16_t)packet->value;
 
 	if (!address_is_root(local_address) ||
 	    (current_state != NODE_REGISTERED)) {
@@ -4482,6 +4505,20 @@ static void handle_join_acknowledge(
 
 	idx = address_table_find_by_assigned(packet->assigned_id);
 	if (idx >= 0) {
+		if (address_table[idx].join_nonce != ack_nonce) {
+			LOG_WRN(
+				"JOIN_ACKNOWLEDGE for %u:%u nonce=%u ignored "
+				"(expected nonce=%u)",
+				(unsigned int)ADDRESS_NETWORK(
+					packet->assigned_id),
+				(unsigned int)ADDRESS_NODE(
+					packet->assigned_id),
+				(unsigned int)ack_nonce,
+				(unsigned int)address_table[idx].join_nonce
+			);
+			return;
+		}
+
 		already_active = address_table[idx].active &&
 				 !address_table[idx].pending;
 
@@ -4543,6 +4580,18 @@ static void handle_join_acknowledge(
 		return;
 	}
 
+	if (netid_table[idx].join_nonce != ack_nonce) {
+		LOG_WRN(
+			"JOIN_ACKNOWLEDGE for cluster head %u:%u nonce=%u "
+			"ignored (expected nonce=%u)",
+			(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
+			(unsigned int)ADDRESS_NODE(packet->assigned_id),
+			(unsigned int)ack_nonce,
+			(unsigned int)netid_table[idx].join_nonce
+		);
+		return;
+	}
+
 	already_active = netid_table[idx].active &&
 			 !netid_table[idx].pending;
 
@@ -4591,6 +4640,7 @@ static void handle_join_acknowledge(
  * JOIN_ACTIVE_CONFIRM: joiner stops ACK retries and starts DATA.
  * Prevents the Q6 inconsistency where the child believes it owns
  * 1:n while the root never activated (or later reallocated) it.
+ * Match assigned + sequence + echoed join nonce.
  */
 static void handle_join_active_confirm(
 	const struct oz_packet *packet,
@@ -4601,8 +4651,10 @@ static void handle_join_active_confirm(
 	print_packet("JOIN_ACTIVE_CONFIRM RX", packet);
 
 	LOG_INF(
-		"JOIN_ACTIVE_CONFIRM seq=%u assigned=%u:%u parent=%u:%u hop=%u",
+		"JOIN_ACTIVE_CONFIRM seq=%u nonce=%u assigned=%u:%u "
+		"parent=%u:%u hop=%u",
 		(unsigned int)packet->sequence,
+		(unsigned int)(uint16_t)packet->value,
 		(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
 		(unsigned int)ADDRESS_NODE(packet->assigned_id),
 		(unsigned int)ADDRESS_NETWORK(packet->parent_id),
@@ -4632,11 +4684,15 @@ static void handle_join_active_confirm(
 		return;
 	}
 
-	if (packet->sequence != join_ack_sequence) {
+	if ((packet->sequence != join_ack_sequence) ||
+	    ((uint16_t)packet->value != join_ack_nonce)) {
 		LOG_WRN(
-			"JOIN_ACTIVE_CONFIRM seq=%u ignored (expected seq=%u)",
+			"JOIN_ACTIVE_CONFIRM seq=%u nonce=%u ignored "
+			"(expected seq=%u nonce=%u)",
 			(unsigned int)packet->sequence,
-			(unsigned int)join_ack_sequence
+			(unsigned int)(uint16_t)packet->value,
+			(unsigned int)join_ack_sequence,
+			(unsigned int)join_ack_nonce
 		);
 		return;
 	}
