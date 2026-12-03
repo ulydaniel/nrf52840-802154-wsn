@@ -25,6 +25,7 @@ PROBE timeout        → retransmit PROBE (K backoff)
 JOIN_RESPONSE timeout → retransmit JOIN_REQUEST (≤3), else revert → PROBING
 JOIN_ACK timeout     → root releases pending address
 JOIN_ACK (joiner)    → retransmit until JOIN_ACTIVE_CONFIRM (≤4), else revert
+ACTIVE silent ≥20 s  → root reclaims address / dependent NETID (DATA lease)
 Duplicate REQUEST    → retransmit original JOIN_RESPONSE (same 1:n)
 Duplicate ACK (ACTIVE) → retransmit JOIN_ACTIVE_CONFIRM
 Bad sig / version    → ignore + log
@@ -61,6 +62,7 @@ Bad sig / version    → ignore + log
 #define JOIN_ACK_PENDING_TIMEOUT_SECONDS 10
 #define JOIN_ACK_RETRY_INTERVAL_SECONDS  2
 #define JOIN_ACK_MAX_RETRIES             4
+#define ACTIVE_LEASE_TIMEOUT_SECONDS    20
 ```
 
 | Symbol | Role |
@@ -71,6 +73,7 @@ Bad sig / version    → ignore + log
 | `JOIN_ACK_PENDING_TIMEOUT_SECONDS` | Root releases pending `1:n` if ACK never arrives |
 | `JOIN_ACK_RETRY_INTERVAL_SECONDS` | Joiner retransmit period while awaiting `JOIN_ACTIVE_CONFIRM` |
 | `JOIN_ACK_MAX_RETRIES` | Joiner give-up → revert / PROBE (aligned under the 10 s pending lease) |
+| `ACTIVE_LEASE_TIMEOUT_SECONDS` | Root reclaims ACTIVE `1:n` / cluster head if no DATA/ACK refresh |
 
 Zephyr one-shot timers used: `probe_timer`, `selection_timer`, `join_timer`, `data_timer`.
 

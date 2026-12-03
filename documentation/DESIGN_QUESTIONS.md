@@ -62,7 +62,7 @@ Key mechanisms (`SECTION5` / `SECTION6`):
 - `address_table_address_taken()` — never issue an address already `in_use`
 - `address_table_find_by_nonce()` — concurrent `0xFFFE` joiners keyed by nonce, not MAC
 - Pending reservation until ACK — address is held during the three-way handshake
-- Active rows stay unique for the life of that membership (this milestone does not reclaim ACTIVE on radio leave)
+- Active rows stay unique while the member keeps refreshing its lease via DATA (or JOIN_ACK); after `ACTIVE_LEASE_TIMEOUT_SECONDS` of silence the root reclaims the address
 
 **WSN takeaway:** Centralized address authorities (like a Zigbee coordinator or this root) must treat allocation as a **transaction**: reserve → confirm → activate, and treat duplicate requests as idempotent retransmits of the same grant.
 

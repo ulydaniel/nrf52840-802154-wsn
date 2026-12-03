@@ -25,22 +25,27 @@
  *      Joining (PROBING)  --PROBE broadcast-->  Registered node
  *      Joining (PROBING)  <-HEARTBEAT (MAC broadcast; OZ dest=joiner)--
  *                           Registered node
- *      Joining selects parent (lowest hop, then strongest RSSI,
- *      then lowest address), then:
- *      Joining (WAITING)  --JOIN_REQUEST----->  Root (or parent for cluster)
- *      Joining (WAITING)  <-JOIN_RESPONSE-----  Root (assigns 1:n)
- *      Joining (REGISTERED)--JOIN_ACK-------->  Root (marks active)
- *      Joining (REGISTERED)<-JOIN_ACTIVE_CONFIRM- Root
- *      (joiner retries JOIN_ACK until confirm; then 1 Hz DATA)
+ *      Joining selects parent among HEARTBEATs with capacity
+ *      available, then priority (cluster head < router < root),
+ *      then lowest hop, strongest RSSI, lowest address:
+ *      Joining (WAITING)  --JOIN_REQUEST----->  Root / CH / member
+ *      Joining (WAITING)  <-JOIN_RESPONSE-----  allocator (1:n or N:n)
+ *      Joining (REGISTERED)--JOIN_ACK-------->  allocator
+ *      Joining (REGISTERED)<-JOIN_ACTIVE_CONFIRM- allocator
+ *      (joiner retries JOIN_ACK until confirm; then DATA every 4 s)
  *
  *      Cluster tree (assignment §10 / Test 9):
  *      Root network 1 admits ROOT_MAX_DIRECT_CHILDREN members
  *      (ACTIVE or PENDING — pending reserves a slot so concurrent
  *      JOIN_REQUESTs cannot overshoot the cap before ACK).
- *      When full, root stops HEARTBEAT / new JOIN_REQUEST handling.
+ *      When full, root still HEARTBEATs with capacity_reached=1 so
+ *      joiners see it, but ignores new network-1 JOIN allocations.
  *      A late joiner selects a member; that member sends NETID_REQUEST;
  *      root grants a child network via NETID_RESPONSE; the joiner
  *      becomes cluster head (N:254) and the member becomes a router.
+ *      Cluster heads likewise HEARTBEAT (with priority 0) and may
+ *      allocate N:1..N:253 up to CLUSTER_HEAD_MAX_DIRECT_CHILDREN;
+ *      when full they advertise capacity_reached=1 but keep replying.
  *
  *      Joining node: every K seconds a PROBE is broadcast.
  *      Heartbeats collected during a selection window drive
@@ -48,16 +53,22 @@
  *      request or revert to UNREGISTERED / PROBING.
  *      Lost JOIN_ACK is retried until ACTIVE confirm or give-up.
  *
- *      HEARTBEAT carries: probe RSSI, GUID, battery level
- *      and a heartbeat sequence number (see Message bodies).
+ *      HEARTBEAT carries: probe RSSI, GUID, battery level,
+ *      heartbeat sequence, capacity_reached, and priority
+ *      (see Message bodies).
  *
  *      Both roles decode received packets and dispatch them
  *      through a function-pointer table indexed by message type.
  *
- *      After REGISTERED, joining nodes send DATA every 1 s
+ *      After REGISTERED, joining nodes send DATA every 4 s
  *      (sequential sensor value) toward their parent. Intermediate
  *      parents forward toward the root; the root reports missing
  *      sequences per child source.
+ *
+ *      ACTIVE lease / reclaim: root refreshes last_seen on DATA
+ *      (and JOIN_ACK). If silent for ACTIVE_LEASE_TIMEOUT_SECONDS,
+ *      the address (and dependent child networks) is released so
+ *      1:n / N:254 can be reused by a later joiner.
  *
  * Threading (Zephyr):
  *      Radio callback  → receive_queue (never blocks)
@@ -190,7 +201,8 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  * Both ACTIVE and PENDING address-table rows count: a pending
  * allocation reserves capacity so two near-simultaneous JOIN_REQUESTs
  * cannot both mint addresses before either ACK arrives.
- * When full, the root suppresses HEARTBEAT replies and ignores new
+ * When full, the root still answers PROBE with HEARTBEAT
+ * (capacity_reached=1) so joiners know it is alive, but ignores new
  * JOIN_REQUEST allocations so a late joiner selects a registered
  * member, which opens a NETID_REQUEST / NETID_RESPONSE exchange and
  * forms a child cluster (see documentation/CLUSTER_TREE_MULTIHOP.md).
@@ -199,6 +211,30 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  * that need a larger root cluster without spawning child networks.
  */
 #define ROOT_MAX_DIRECT_CHILDREN  1
+
+/*
+ * Child-network capacity (cluster head N:254 builds).
+ *
+ * Once a joiner becomes cluster head, it may allocate N:1..N:253
+ * the same way the root allocates 1:1..1:253. ACTIVE+PENDING rows
+ * count against this cap. At capacity the CH still HEARTBEATs with
+ * capacity_reached=1 so nearby joiners prefer other parents.
+ */
+#define CLUSTER_HEAD_MAX_DIRECT_CHILDREN  1
+
+/*
+ * HEARTBEAT capacity_reached / priority body fields.
+ *
+ * capacity_reached: 0 = network has join slots; 1 = full (still
+ *   advertise presence, but joiners must not JOIN_REQUEST here).
+ * priority (lower wins parent selection after capacity filter):
+ *   0 = cluster head, 1 = router / ordinary member, 2 = root.
+ */
+#define HB_CAPACITY_AVAILABLE       0
+#define HB_CAPACITY_REACHED         1
+#define HB_PRIORITY_CLUSTER_HEAD    0
+#define HB_PRIORITY_ROUTER          1
+#define HB_PRIORITY_ROOT            2
 
 
 /* =========================================================
@@ -344,6 +380,14 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define JOIN_ACK_PENDING_TIMEOUT_SECONDS 10
 #define JOIN_ACK_RETRY_INTERVAL_SECONDS  2
 #define JOIN_ACK_MAX_RETRIES             4
+/*
+ * ACTIVE lease: after JOIN_ACK the root expects periodic DATA
+ * (TX_PERIOD_MS) from each member / cluster head. If last_seen
+ * is older than this, the address (and any dependent child
+ * network) is reclaimed so 1:n / N:254 can be reused.
+ * 20 s ≈ five missed 4 s DATA periods with margin for loss.
+ */
+#define ACTIVE_LEASE_TIMEOUT_SECONDS     20
 #define ADDRESS_TABLE_CAPACITY           16
 #define JOINING_LOOP_POLL_MS             100
 /* NETID_REQUEST retries piggy-back on the joiner's JOIN_REQUEST retries. */
@@ -393,7 +437,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  *      JOIN_REQUEST    parent   = selected parent
  *                      hop      = proposed child hop (parent+1)
  *                      value    = join nonce (concurrent-joiner id)
- *      JOIN_RESPONSE   assigned = address granted by root
+ *      JOIN_RESPONSE   assigned = address granted by allocator
  *                      parent   = parent the joiner should use
  *                      hop      = hop count for the new child
  *                      value    = echoes join nonce (concurrent demux)
@@ -401,7 +445,8 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  *      JOIN_ACKNOWLEDGE assigned = address the joiner accepted
  *                      parent   = parent the joiner installed
  *                      value    = echoes join nonce (bind ACK to grant)
- *      JOIN_ACTIVE_CONFIRM assigned = address marked ACTIVE at root
+ *                      dest     = root (1:n / N:254) or CH (N:1..N:253)
+ *      JOIN_ACTIVE_CONFIRM assigned = address marked ACTIVE
  *                      parent   = parent recorded in the table
  *                      hop      = hop recorded in the table
  *                      value    = echoes join nonce (confirm demux)
@@ -410,8 +455,8 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  *                      hop      = hops remaining / sender hop
  *
  * Multi-byte application fields are serialized explicitly
- * as little endian. Message bodies (e.g. HEARTBEAT GUID /
- * battery) still append after this header.
+ * as little endian. Message bodies (HEARTBEAT GUID / battery /
+ * capacity_reached / priority) append after this header.
  * ========================================================= */
 
 #define OZ_PACKET_SIZE   17
@@ -444,12 +489,14 @@ struct oz_packet {
  * header. The header is always parsed first; the handler
  * for the message type then parses its own body.
  *
- * HEARTBEAT body, 13 bytes (frame bytes 17-29):
+ * HEARTBEAT body, 15 bytes (frame bytes 17-31):
  *
  * Body  0-7   GUID (64-bit factory device ID, hwinfo order)
  * Body  8-9   Battery voltage, millivolts
  * Body  10    Battery level, percent (0xFF = unknown)
  * Body  11-12 Heartbeat sequence (receiver's own counter)
+ * Body  13    capacity_reached (0=available, 1=full)
+ * Body  14    priority (0=CH, 1=router/member, 2=root)
  *
  * The OZ header of a HEARTBEAT still carries:
  *
@@ -462,7 +509,7 @@ struct oz_packet {
 #define GUID_SIZE                8
 #define OZ_MAX_BODY_SIZE         64
 
-#define HEARTBEAT_BODY_SIZE      13
+#define HEARTBEAT_BODY_SIZE      15
 #define HEARTBEAT_FRAME_SIZE     (OZ_PACKET_SIZE + HEARTBEAT_BODY_SIZE)
 
 
@@ -474,6 +521,9 @@ struct heartbeat_body {
 	uint8_t battery_percent;
 
 	uint16_t heartbeat_sequence;
+
+	uint8_t capacity_reached;
+	uint8_t priority;
 };
 
 
@@ -627,12 +677,15 @@ K_TIMER_DEFINE(join_timer, NULL, NULL);
 /*
  * HEARTBEAT candidates collected during the selection window.
  * rssi_dbm is how well we hear the responder (RX frame RSSI).
+ * capacity_reached / priority come from the HEARTBEAT body.
  */
 struct parent_candidate {
 	uint16_t address;
 	uint16_t parent_id;
 	uint8_t hop_count;
 	int16_t rssi_dbm;
+	uint8_t capacity_reached;
+	uint8_t priority;
 	bool valid;
 };
 
@@ -696,6 +749,26 @@ struct pending_cluster_join {
 };
 
 static struct pending_cluster_join pending_cluster;
+
+/*
+ * Cluster-head local address table (N:1 .. N:253).
+ * Mirrors the root address_table for child-network membership.
+ */
+struct ch_address_record {
+	uint16_t address;
+	uint16_t parent;
+	uint8_t hop_count;
+	uint16_t request_sequence;
+	uint16_t join_nonce;
+	uint16_t requester_mac;
+	bool pending;
+	bool active;
+	bool in_use;
+	int64_t pending_deadline_ms;
+	int64_t last_seen_ms;
+};
+
+static struct ch_address_record ch_address_table[ADDRESS_TABLE_CAPACITY];
 #endif
 
 #if NODE_ROLE == ROLE_ROOT && TEST6_DROP_FIRST_JOIN_ACK
@@ -705,7 +778,8 @@ static bool test6_join_ack_dropped;
 #if NODE_ROLE == ROLE_ROOT
 /*
  * Root address-allocation table (assignment §5 / §4.5–4.6).
- * Pending rows wait for JOIN_ACKNOWLEDGE; active rows are live.
+ * Pending rows wait for JOIN_ACKNOWLEDGE; active rows are live
+ * until their DATA/ACK lease expires (see last_seen_ms).
  *
  * Joiners share IEEE short address 0xFFFE before registration, so
  * duplicate detection keys on join_nonce (JOIN_REQUEST.value) rather
@@ -722,6 +796,7 @@ struct address_record {
 	bool active;
 	bool in_use;
 	int64_t pending_deadline_ms;
+	int64_t last_seen_ms; /* ACTIVE keepalive (DATA / ACK) */
 };
 
 static struct address_record address_table[ADDRESS_TABLE_CAPACITY];
@@ -741,6 +816,7 @@ struct netid_record {
 	bool pending;
 	bool active;
 	bool in_use;
+	int64_t last_seen_ms; /* ACTIVE cluster-head keepalive */
 };
 
 static struct netid_record netid_table[NETID_TABLE_CAPACITY];
@@ -761,6 +837,13 @@ struct data_collector_entry {
 };
 
 static struct data_collector_entry data_collectors[ADDRESS_TABLE_CAPACITY];
+
+static int data_collector_find(uint16_t source);
+static void data_collector_release_source(uint16_t source);
+static int netid_table_find_by_cluster_head(uint16_t cluster_head);
+static void netid_table_release(int idx);
+static void root_touch_member_lease(uint16_t address);
+static void address_table_reclaim(int idx, const char *reason);
 #endif
 
 
@@ -1115,30 +1198,69 @@ static bool node_can_send_probe(void)
 static bool root_network_at_capacity(void);
 #endif
 
+#if NODE_ROLE == ROLE_JOINING
+static bool ch_network_at_capacity(void);
+static void ch_address_table_clear(void);
+static void ch_address_table_check_timeouts(void);
+static void ch_touch_member_lease(uint16_t address);
+#endif
+
 /*
- * Registered nodes answer PROBE with HEARTBEAT, except:
- *   - root at capacity (Test 9: force late joiners onto members)
- *   - cluster heads (formation demo: only ordinary members / routers)
+ * Any REGISTERED node answers PROBE with HEARTBEAT — including
+ * root / cluster head at capacity. capacity_reached in the body
+ * tells joiners whether JOIN_REQUEST is welcome; priority steers
+ * parent choice among available candidates.
  */
 static bool node_can_reply_heartbeat(void)
 {
-	if (current_state != NODE_REGISTERED) {
-		return false;
-	}
+	return current_state == NODE_REGISTERED;
+}
 
+/*
+ * HEARTBEAT priority byte advertised by this node.
+ */
+static uint8_t local_heartbeat_priority(void)
+{
 #if NODE_ROLE == ROLE_ROOT
-	if (root_network_at_capacity()) {
-		return false;
-	}
-#endif
-
-#if NODE_ROLE == ROLE_JOINING
+	return HB_PRIORITY_ROOT;
+#elif NODE_ROLE == ROLE_JOINING
 	if (is_cluster_head) {
-		return false;
+		return HB_PRIORITY_CLUSTER_HEAD;
 	}
-#endif
 
-	return true;
+	/* Routers and ordinary members share priority 1. */
+	return HB_PRIORITY_ROUTER;
+#else
+	return HB_PRIORITY_ROUTER;
+#endif
+}
+
+/*
+ * HEARTBEAT capacity_reached byte: 0 = join slots open, 1 = full.
+ */
+static uint8_t local_capacity_reached(void)
+{
+#if NODE_ROLE == ROLE_ROOT
+	return root_network_at_capacity() ?
+	       HB_CAPACITY_REACHED : HB_CAPACITY_AVAILABLE;
+#elif NODE_ROLE == ROLE_JOINING
+	if (is_cluster_head) {
+		return ch_network_at_capacity() ?
+		       HB_CAPACITY_REACHED : HB_CAPACITY_AVAILABLE;
+	}
+
+	/*
+	 * Ordinary members / routers sponsor at most one NETID join
+	 * at a time. Mark full while a cluster grant is in flight.
+	 */
+	if (pending_cluster.active) {
+		return HB_CAPACITY_REACHED;
+	}
+
+	return HB_CAPACITY_AVAILABLE;
+#else
+	return HB_CAPACITY_AVAILABLE;
+#endif
 }
 
 #if NODE_ROLE == ROLE_JOINING
@@ -1230,6 +1352,7 @@ static void node_revert_to_unregistered(void)
 	is_cluster_head = false;
 	is_router = false;
 	memset(&pending_cluster, 0, sizeof(pending_cluster));
+	ch_address_table_clear();
 
 	clear_parent_candidates();
 	clear_join_request_state();
@@ -1657,6 +1780,9 @@ static void serialize_heartbeat_body(
 	buffer[10] = body->battery_percent;
 
 	sys_put_le16(body->heartbeat_sequence, &buffer[11]);
+
+	buffer[13] = body->capacity_reached;
+	buffer[14] = body->priority;
 }
 
 
@@ -1676,6 +1802,9 @@ static bool deserialize_heartbeat_body(
 	body->battery_percent = buffer[10];
 
 	body->heartbeat_sequence = sys_get_le16(&buffer[11]);
+
+	body->capacity_reached = buffer[13];
+	body->priority = buffer[14];
 
 	return true;
 }
@@ -2649,11 +2778,87 @@ static void address_table_release(int idx)
 	memset(&address_table[idx], 0, sizeof(address_table[idx]));
 }
 
+/*
+ * Drop an ACTIVE (or timed-out) network-1 member: free the DATA
+ * collector, orphan any child networks that used this node as
+ * router, then clear the address-table row so 1:n is reusable.
+ */
+static void address_table_reclaim(int idx, const char *reason)
+{
+	uint16_t addr;
+	int i;
+
+	if ((idx < 0) || (idx >= ADDRESS_TABLE_CAPACITY) ||
+	    !address_table[idx].in_use) {
+		return;
+	}
+
+	addr = address_table[idx].address;
+
+	LOG_WRN(
+		"Reclaiming %u:%u (%s)",
+		(unsigned int)ADDRESS_NETWORK(addr),
+		(unsigned int)ADDRESS_NODE(addr),
+		(reason != NULL) ? reason : "unspecified"
+	);
+
+	data_collector_release_source(addr);
+
+	for (i = 0; i < NETID_TABLE_CAPACITY; i++) {
+		if (netid_table[i].in_use &&
+		    (netid_table[i].router_address == addr)) {
+			LOG_WRN(
+				"Cascade: releasing child network %u "
+				"(router %u:%u gone)",
+				(unsigned int)netid_table[i].network_id,
+				(unsigned int)ADDRESS_NETWORK(addr),
+				(unsigned int)ADDRESS_NODE(addr)
+			);
+			netid_table_release(i);
+		}
+	}
+
+	address_table_release(idx);
+
+	if (!root_network_at_capacity()) {
+		LOG_INF(
+			"Root network has free capacity after reclaim "
+			"(max %u ACTIVE+PENDING)",
+			(unsigned int)ROOT_MAX_DIRECT_CHILDREN
+		);
+	}
+}
+
+/*
+ * Refresh the ACTIVE lease when the root hears from a member
+ * (periodic DATA) or when a duplicate JOIN_ACK arrives.
+ */
+static void root_touch_member_lease(uint16_t address)
+{
+	int idx;
+	int64_t now = k_uptime_get();
+
+	idx = address_table_find_by_assigned(address);
+	if ((idx >= 0) && address_table[idx].active &&
+	    !address_table[idx].pending) {
+		address_table[idx].last_seen_ms = now;
+	}
+
+	idx = netid_table_find_by_cluster_head(address);
+	if ((idx >= 0) && netid_table[idx].active &&
+	    !netid_table[idx].pending) {
+		netid_table[idx].last_seen_ms = now;
+	}
+}
+
 static void address_table_check_timeouts(void)
 {
 	int64_t now = k_uptime_get();
+	int64_t lease_ms =
+		(int64_t)ACTIVE_LEASE_TIMEOUT_SECONDS * 1000LL;
 	int i;
 
+	/* PENDING: never got JOIN_ACKNOWLEDGE. */
 	for (i = 0; i < ADDRESS_TABLE_CAPACITY; i++) {
 		if (!address_table[i].in_use || !address_table[i].pending) {
 			continue;
@@ -2667,7 +2872,53 @@ static void address_table_check_timeouts(void)
 				(unsigned int)ADDRESS_NODE(
 					address_table[i].address)
 			);
-			address_table_release(i);
+			address_table_reclaim(i, "JOIN_ACK timeout");
+		}
+	}
+
+	/* ACTIVE network-1 members: silent too long → free 1:n. */
+	for (i = 0; i < ADDRESS_TABLE_CAPACITY; i++) {
+		if (!address_table[i].in_use ||
+		    !address_table[i].active ||
+		    address_table[i].pending) {
+			continue;
+		}
+
+		if ((now - address_table[i].last_seen_ms) >= lease_ms) {
+			LOG_WRN(
+				"ACTIVE lease expired for %u:%u "
+				"(no DATA/ACK for >= %u s)",
+				(unsigned int)ADDRESS_NETWORK(
+					address_table[i].address),
+				(unsigned int)ADDRESS_NODE(
+					address_table[i].address),
+				(unsigned int)ACTIVE_LEASE_TIMEOUT_SECONDS
+			);
+			address_table_reclaim(i, "ACTIVE lease expired");
+		}
+	}
+
+	/* ACTIVE cluster heads: same lease on NETID rows. */
+	for (i = 0; i < NETID_TABLE_CAPACITY; i++) {
+		if (!netid_table[i].in_use ||
+		    !netid_table[i].active ||
+		    netid_table[i].pending) {
+			continue;
+		}
+
+		if ((now - netid_table[i].last_seen_ms) >= lease_ms) {
+			LOG_WRN(
+				"ACTIVE lease expired for cluster head %u:%u "
+				"(no DATA/ACK for >= %u s); reclaiming "
+				"network %u",
+				(unsigned int)ADDRESS_NETWORK(
+					netid_table[i].cluster_head),
+				(unsigned int)ADDRESS_NODE(
+					netid_table[i].cluster_head),
+				(unsigned int)ACTIVE_LEASE_TIMEOUT_SECONDS,
+				(unsigned int)netid_table[i].network_id
+			);
+			netid_table_release(i);
 		}
 	}
 }
@@ -2831,6 +3082,27 @@ static int netid_table_allocate(
 	return 0;
 }
 
+static void netid_table_release(int idx)
+{
+	if ((idx < 0) || (idx >= NETID_TABLE_CAPACITY) ||
+	    !netid_table[idx].in_use) {
+		return;
+	}
+
+	LOG_INF(
+		"Released network ID %u cluster head %u:%u "
+		"(pending=%d active=%d)",
+		(unsigned int)netid_table[idx].network_id,
+		(unsigned int)ADDRESS_NETWORK(netid_table[idx].cluster_head),
+		(unsigned int)ADDRESS_NODE(netid_table[idx].cluster_head),
+		(int)netid_table[idx].pending,
+		(int)netid_table[idx].active
+	);
+
+	data_collector_release_source(netid_table[idx].cluster_head);
+	memset(&netid_table[idx], 0, sizeof(netid_table[idx]));
+}
+
 static int send_netid_response_for_record(
 	const struct netid_record *record,
 	uint16_t request_sequence,
@@ -2976,6 +3248,328 @@ static int send_join_active_confirm(
 #if NODE_ROLE == ROLE_JOINING
 
 /* =========================================================
+ * Cluster-head child-network address table (N:1 .. N:253)
+ * ========================================================= */
+
+static void ch_address_table_clear(void)
+{
+	memset(ch_address_table, 0, sizeof(ch_address_table));
+}
+
+static size_t ch_address_table_count_committed(void)
+{
+	size_t i;
+	size_t committed = 0;
+
+	for (i = 0; i < ADDRESS_TABLE_CAPACITY; i++) {
+		if (ch_address_table[i].in_use &&
+		    (ch_address_table[i].active ||
+		     ch_address_table[i].pending)) {
+			committed++;
+		}
+	}
+
+	return committed;
+}
+
+static bool ch_network_at_capacity(void)
+{
+	return ch_address_table_count_committed() >=
+	       CLUSTER_HEAD_MAX_DIRECT_CHILDREN;
+}
+
+static int ch_address_table_find_by_nonce(uint16_t join_nonce)
+{
+	int i;
+
+	if (join_nonce == 0) {
+		return -1;
+	}
+
+	for (i = 0; i < ADDRESS_TABLE_CAPACITY; i++) {
+		if (ch_address_table[i].in_use &&
+		    (ch_address_table[i].join_nonce == join_nonce)) {
+			return i;
+		}
+	}
+
+	return -1;
+}
+
+static int ch_address_table_find_by_assigned(uint16_t assigned)
+{
+	int i;
+
+	for (i = 0; i < ADDRESS_TABLE_CAPACITY; i++) {
+		if (ch_address_table[i].in_use &&
+		    (ch_address_table[i].address == assigned)) {
+			return i;
+		}
+	}
+
+	return -1;
+}
+
+static bool ch_address_table_address_taken(uint16_t addr)
+{
+	return ch_address_table_find_by_assigned(addr) >= 0;
+}
+
+static bool ch_address_table_parent_ok(uint16_t parent)
+{
+	int idx;
+
+	if (parent == local_address) {
+		return true;
+	}
+
+	idx = ch_address_table_find_by_assigned(parent);
+	return (idx >= 0) && ch_address_table[idx].active;
+}
+
+static uint8_t ch_address_table_parent_hop(uint16_t parent)
+{
+	int idx;
+
+	if (parent == local_address) {
+		return hop_count;
+	}
+
+	idx = ch_address_table_find_by_assigned(parent);
+	if ((idx >= 0) && ch_address_table[idx].active) {
+		return ch_address_table[idx].hop_count;
+	}
+
+	return HOP_COUNT_UNKNOWN;
+}
+
+static int ch_address_table_alloc_slot(void)
+{
+	int i;
+
+	for (i = 0; i < ADDRESS_TABLE_CAPACITY; i++) {
+		if (!ch_address_table[i].in_use) {
+			return i;
+		}
+	}
+
+	return -ENOMEM;
+}
+
+static void ch_address_table_release(int idx)
+{
+	if ((idx < 0) || (idx >= ADDRESS_TABLE_CAPACITY)) {
+		return;
+	}
+
+	LOG_INF(
+		"CH released address %u:%u (pending=%d active=%d)",
+		(unsigned int)ADDRESS_NETWORK(ch_address_table[idx].address),
+		(unsigned int)ADDRESS_NODE(ch_address_table[idx].address),
+		(int)ch_address_table[idx].pending,
+		(int)ch_address_table[idx].active
+	);
+
+	memset(&ch_address_table[idx], 0, sizeof(ch_address_table[idx]));
+}
+
+static int ch_address_table_allocate(
+	uint16_t parent,
+	uint8_t child_hop,
+	uint16_t request_sequence,
+	uint16_t join_nonce,
+	uint16_t requester_mac,
+	struct ch_address_record **out_record)
+{
+	int slot;
+	uint8_t node_id;
+	uint8_t network_id;
+	uint16_t candidate;
+
+	slot = ch_address_table_alloc_slot();
+	if (slot < 0) {
+		LOG_ERR(
+			"CH address table full (%d entries)",
+			ADDRESS_TABLE_CAPACITY
+		);
+		return -ENOMEM;
+	}
+
+	network_id = ADDRESS_NETWORK(local_address);
+
+	for (node_id = NODE_ID_FIRST_ASSIGNABLE;
+	     node_id <= NODE_ID_LAST_ASSIGNABLE;
+	     node_id++) {
+		candidate = MAKE_ADDRESS(network_id, node_id);
+		if (!ch_address_table_address_taken(candidate)) {
+			break;
+		}
+	}
+
+	if (node_id > NODE_ID_LAST_ASSIGNABLE) {
+		LOG_ERR(
+			"CH address pool exhausted (%u:1 .. %u:253)",
+			(unsigned int)network_id,
+			(unsigned int)network_id
+		);
+		return -ENOSPC;
+	}
+
+	memset(&ch_address_table[slot], 0, sizeof(ch_address_table[slot]));
+	ch_address_table[slot].address = candidate;
+	ch_address_table[slot].parent = parent;
+	ch_address_table[slot].hop_count = child_hop;
+	ch_address_table[slot].request_sequence = request_sequence;
+	ch_address_table[slot].join_nonce = join_nonce;
+	ch_address_table[slot].requester_mac = requester_mac;
+	ch_address_table[slot].pending = true;
+	ch_address_table[slot].active = false;
+	ch_address_table[slot].in_use = true;
+	ch_address_table[slot].pending_deadline_ms =
+		k_uptime_get() +
+		(JOIN_ACK_PENDING_TIMEOUT_SECONDS * 1000);
+
+	*out_record = &ch_address_table[slot];
+
+	LOG_INF(
+		"CH allocated pending %u:%u parent=%u:%u hop=%u nonce=%u "
+		"mac=0x%04X seq=%u",
+		(unsigned int)ADDRESS_NETWORK(candidate),
+		(unsigned int)ADDRESS_NODE(candidate),
+		(unsigned int)ADDRESS_NETWORK(parent),
+		(unsigned int)ADDRESS_NODE(parent),
+		(unsigned int)child_hop,
+		(unsigned int)join_nonce,
+		(unsigned int)requester_mac,
+		(unsigned int)request_sequence
+	);
+
+	return 0;
+}
+
+static int ch_send_join_response_for_record(
+	const struct ch_address_record *record,
+	uint16_t request_sequence,
+	uint16_t mac_destination)
+{
+	struct oz_packet response;
+	int ret;
+
+	build_packet(
+		&response,
+		MSG_TYPE_JOIN_RESPONSE,
+		UNASSIGNED_ADDRESS,
+		(int16_t)record->join_nonce,
+		request_sequence
+	);
+
+	response.parent_id = record->parent;
+	response.assigned_id = record->address;
+	response.hop_count = record->hop_count;
+
+	print_packet("JOIN_RESPONSE TX", &response);
+
+	ret = send_oz_packet(&response, mac_destination);
+	if (ret) {
+		LOG_ERR("CH JOIN_RESPONSE TX failed: %d", ret);
+	}
+
+	return ret;
+}
+
+static int ch_send_join_active_confirm(
+	const struct ch_address_record *record,
+	uint16_t sequence)
+{
+	struct oz_packet confirm;
+	int ret;
+
+	build_packet(
+		&confirm,
+		MSG_TYPE_JOIN_ACTIVE_CONFIRM,
+		record->address,
+		(int16_t)record->join_nonce,
+		sequence
+	);
+
+	confirm.parent_id = record->parent;
+	confirm.assigned_id = record->address;
+	confirm.hop_count = record->hop_count;
+
+	print_packet("JOIN_ACTIVE_CONFIRM TX", &confirm);
+
+	ret = send_oz_packet(&confirm, record->address);
+	if (ret) {
+		LOG_ERR("CH JOIN_ACTIVE_CONFIRM TX failed: %d", ret);
+	}
+
+	return ret;
+}
+
+static void ch_touch_member_lease(uint16_t address)
+{
+	int idx;
+	int64_t now = k_uptime_get();
+
+	idx = ch_address_table_find_by_assigned(address);
+	if ((idx >= 0) && ch_address_table[idx].active &&
+	    !ch_address_table[idx].pending) {
+		ch_address_table[idx].last_seen_ms = now;
+	}
+}
+
+static void ch_address_table_check_timeouts(void)
+{
+	int64_t now = k_uptime_get();
+	int64_t lease_ms =
+		(int64_t)ACTIVE_LEASE_TIMEOUT_SECONDS * 1000LL;
+	int i;
+
+	if (!is_cluster_head) {
+		return;
+	}
+
+	for (i = 0; i < ADDRESS_TABLE_CAPACITY; i++) {
+		if (!ch_address_table[i].in_use ||
+		    !ch_address_table[i].pending) {
+			continue;
+		}
+
+		if (now >= ch_address_table[i].pending_deadline_ms) {
+			LOG_WRN(
+				"CH JOIN_ACK timeout for pending %u:%u; releasing",
+				(unsigned int)ADDRESS_NETWORK(
+					ch_address_table[i].address),
+				(unsigned int)ADDRESS_NODE(
+					ch_address_table[i].address)
+			);
+			ch_address_table_release(i);
+		}
+	}
+
+	for (i = 0; i < ADDRESS_TABLE_CAPACITY; i++) {
+		if (!ch_address_table[i].in_use ||
+		    !ch_address_table[i].active ||
+		    ch_address_table[i].pending) {
+			continue;
+		}
+
+		if ((now - ch_address_table[i].last_seen_ms) >= lease_ms) {
+			LOG_WRN(
+				"CH ACTIVE lease expired for %u:%u "
+				"(no DATA/ACK for >= %u s)",
+				(unsigned int)ADDRESS_NETWORK(
+					ch_address_table[i].address),
+				(unsigned int)ADDRESS_NODE(
+					ch_address_table[i].address),
+				(unsigned int)ACTIVE_LEASE_TIMEOUT_SECONDS
+			);
+			ch_address_table_release(i);
+		}
+	}
+}
+
+/* =========================================================
  * Parent selection + JOIN_REQUEST (§4.3–4.4)
  * ========================================================= */
 
@@ -2983,7 +3577,9 @@ static void record_parent_candidate(
 	uint16_t address,
 	uint16_t parent_id,
 	uint8_t hop,
-	int16_t rssi_dbm)
+	int16_t rssi_dbm,
+	uint8_t capacity_reached,
+	uint8_t priority)
 {
 	size_t i;
 
@@ -2997,6 +3593,9 @@ static void record_parent_candidate(
 			parent_candidates[i].parent_id = parent_id;
 			parent_candidates[i].hop_count = hop;
 			parent_candidates[i].rssi_dbm = rssi_dbm;
+			parent_candidates[i].capacity_reached =
+				capacity_reached;
+			parent_candidates[i].priority = priority;
 			parent_candidates[i].valid = true;
 			return;
 		}
@@ -3013,20 +3612,34 @@ static void record_parent_candidate(
 	parent_candidates[parent_candidate_count].parent_id = parent_id;
 	parent_candidates[parent_candidate_count].hop_count = hop;
 	parent_candidates[parent_candidate_count].rssi_dbm = rssi_dbm;
+	parent_candidates[parent_candidate_count].capacity_reached =
+		capacity_reached;
+	parent_candidates[parent_candidate_count].priority = priority;
 	parent_candidates[parent_candidate_count].valid = true;
 	parent_candidate_count++;
 }
 
 /*
  * Return true if `a` is a better parent than `b`.
- * Policy: lowest hop, then strongest RSSI, then lowest address.
+ * Policy (after capacity filter in select_best_parent):
+ *   1. Lowest priority (CH=0, router=1, root=2)
+ *   2. Lowest hop
+ *   3. Strongest RSSI
+ *   4. Lowest address
  */
 static bool parent_candidate_better(
 	const struct parent_candidate *a,
 	const struct parent_candidate *b)
 {
-	bool a_hop_known = (a->hop_count != HOP_COUNT_UNKNOWN);
-	bool b_hop_known = (b->hop_count != HOP_COUNT_UNKNOWN);
+	bool a_hop_known;
+	bool b_hop_known;
+
+	if (a->priority != b->priority) {
+		return a->priority < b->priority;
+	}
+
+	a_hop_known = (a->hop_count != HOP_COUNT_UNKNOWN);
+	b_hop_known = (b->hop_count != HOP_COUNT_UNKNOWN);
 
 	if (a_hop_known != b_hop_known) {
 		return a_hop_known;
@@ -3057,6 +3670,12 @@ static int select_best_parent(struct parent_candidate *out)
 
 	for (i = 0; i < parent_candidate_count; i++) {
 		if (!parent_candidates[i].valid) {
+			continue;
+		}
+
+		/* Full networks advertise presence but reject joins. */
+		if (parent_candidates[i].capacity_reached !=
+		    HB_CAPACITY_AVAILABLE) {
 			continue;
 		}
 
@@ -3262,11 +3881,13 @@ static int send_cluster_join_response(void)
 static void start_join_with_parent(const struct parent_candidate *chosen)
 {
 	LOG_INF(
-		"Parent selected %u:%u hop=%u rssi=%d (policy: hop, RSSI, addr)",
+		"Parent selected %u:%u hop=%u rssi=%d priority=%u "
+		"(policy: capacity, priority, hop, RSSI, addr)",
 		(unsigned int)ADDRESS_NETWORK(chosen->address),
 		(unsigned int)ADDRESS_NODE(chosen->address),
 		(unsigned int)chosen->hop_count,
-		(int)chosen->rssi_dbm
+		(int)chosen->rssi_dbm,
+		(unsigned int)chosen->priority
 	);
 
 	node_enter_waiting_for_join_response(
@@ -3315,10 +3936,13 @@ static void parent_selection_window_expired(void)
 			"TEST8: selection window ended with no non-root "
 			"parent; keep PROBING"
 		);
-		clear_parent_candidates();
 #else
-		LOG_WRN("Selection window ended with no candidates");
+		LOG_WRN(
+			"Selection window ended with no joinable parents "
+			"(none available, or all capacity_reached); keep PROBING"
+		);
 #endif
+		clear_parent_candidates();
 		return;
 	}
 
@@ -3387,12 +4011,25 @@ static int send_join_acknowledge(
 	uint16_t join_nonce)
 {
 	struct oz_packet ack;
+	uint16_t ack_destination;
 	int ret;
+
+	/*
+	 * Root owns network-1 grants and NETID cluster-head grants.
+	 * Cluster heads own N:1..N:253 grants — ACK those to the
+	 * allocating parent (the CH), not the root.
+	 */
+	if ((ADDRESS_NETWORK(assigned) == NETWORK_ID_ROOT) ||
+	    address_is_cluster_head_addr(assigned)) {
+		ack_destination = ROOT_ADDRESS;
+	} else {
+		ack_destination = parent;
+	}
 
 	build_packet(
 		&ack,
 		MSG_TYPE_JOIN_ACKNOWLEDGE,
-		ROOT_ADDRESS,
+		ack_destination,
 		(int16_t)join_nonce,
 		sequence
 	);
@@ -3403,7 +4040,7 @@ static int send_join_acknowledge(
 
 	print_packet("JOIN_ACKNOWLEDGE TX", &ack);
 
-	ret = send_oz_packet(&ack, ROOT_ADDRESS);
+	ret = send_oz_packet(&ack, ack_destination);
 	if (ret) {
 		LOG_ERR("JOIN_ACKNOWLEDGE TX failed: %d", ret);
 	}
@@ -3650,6 +4287,25 @@ static int data_collector_find(uint16_t source)
 	return -1;
 }
 
+static void data_collector_release_source(uint16_t source)
+{
+	int idx = data_collector_find(source);
+
+	if (idx < 0) {
+		return;
+	}
+
+	LOG_INF(
+		"DATA collector released for %u:%u (rx=%u lost=%u)",
+		(unsigned int)ADDRESS_NETWORK(source),
+		(unsigned int)ADDRESS_NODE(source),
+		(unsigned int)data_collectors[idx].received,
+		(unsigned int)data_collectors[idx].lost
+	);
+
+	memset(&data_collectors[idx], 0, sizeof(data_collectors[idx]));
+}
+
 static int data_collector_alloc(uint16_t source)
 {
 	int i;
@@ -3668,12 +4324,15 @@ static int data_collector_alloc(uint16_t source)
 
 /*
  * Record one DATA sample at the root and log any sequence gaps
- * for that originator since the previous sample.
+ * for that originator since the previous sample. Also refreshes
+ * the ACTIVE address / NETID lease for that originator.
  */
 static void root_collect_data(const struct oz_packet *packet)
 {
 	int idx;
 	uint32_t gap;
+
+	root_touch_member_lease(packet->source_id);
 
 	idx = data_collector_find(packet->source_id);
 	if (idx < 0) {
@@ -3771,6 +4430,21 @@ static void print_heartbeat_body(
 	LOG_INF(
 		"HB Sequence   = %u",
 		(unsigned int)body->heartbeat_sequence
+	);
+
+	LOG_INF(
+		"Capacity      = %u (%s)",
+		(unsigned int)body->capacity_reached,
+		(body->capacity_reached == HB_CAPACITY_REACHED) ?
+			"reached" : "available"
+	);
+
+	LOG_INF(
+		"Priority      = %u (%s)",
+		(unsigned int)body->priority,
+		(body->priority == HB_PRIORITY_CLUSTER_HEAD) ? "cluster-head" :
+		(body->priority == HB_PRIORITY_ROOT) ? "root" :
+		"router/member"
 	);
 
 	if (probe_rssi_dbm == IEEE802154_MAC_RSSI_DBM_UNDEFINED) {
@@ -3917,30 +4591,6 @@ static void handle_probe(
 	int ret;
 
 	if (!node_can_reply_heartbeat()) {
-#if NODE_ROLE == ROLE_ROOT
-		if ((current_state == NODE_REGISTERED) &&
-		    root_network_at_capacity()) {
-			LOG_INF(
-				"PROBE seq=%u ignored (root at capacity %u; "
-				"Test 9 cluster path via members)",
-				(unsigned int)packet->sequence,
-				(unsigned int)ROOT_MAX_DIRECT_CHILDREN
-			);
-			return;
-		}
-#endif
-#if NODE_ROLE == ROLE_JOINING
-		if ((current_state == NODE_REGISTERED) && is_cluster_head) {
-			LOG_INF(
-				"PROBE seq=%u ignored (cluster head %u:%u does "
-				"not HEARTBEAT)",
-				(unsigned int)packet->sequence,
-				(unsigned int)ADDRESS_NETWORK(local_address),
-				(unsigned int)ADDRESS_NODE(local_address)
-			);
-			return;
-		}
-#endif
 		LOG_INF(
 			"PROBE seq=%u ignored (state=%s; only REGISTERED replies)",
 			(unsigned int)packet->sequence,
@@ -3974,6 +4624,16 @@ static void handle_probe(
 	memcpy(body.guid, device_guid, GUID_SIZE);
 	read_battery(&body.battery_mv, &body.battery_percent);
 	body.heartbeat_sequence = heartbeat_tx_sequence++;
+	body.capacity_reached = local_capacity_reached();
+	body.priority = local_heartbeat_priority();
+
+	if (body.capacity_reached == HB_CAPACITY_REACHED) {
+		LOG_INF(
+			"HEARTBEAT capacity_reached=1 (priority=%u); joiners "
+			"see presence but must not JOIN this network",
+			(unsigned int)body.priority
+		);
+	}
 
 	serialize_heartbeat_body(&body, body_buffer);
 
@@ -4005,8 +4665,8 @@ static void handle_probe(
 /*
  * HEARTBEAT: while PROBING, record the responder as a parent
  * candidate. The first accepted reply starts the selection window;
- * when it expires the best candidate (hop, then RSSI, then address)
- * receives a JOIN_REQUEST.
+ * when it expires the best available candidate (capacity, priority,
+ * hop, RSSI, address) receives a JOIN_REQUEST.
  */
 static void handle_heartbeat(
 	const struct oz_packet *packet,
@@ -4067,14 +4727,17 @@ static void handle_heartbeat(
 	}
 
 	LOG_INF(
-		"HEARTBEAT seq=%u from %u:%u accepted (parent=%u:%u hop=%u rssi=%d)",
+		"HEARTBEAT seq=%u from %u:%u accepted (parent=%u:%u hop=%u "
+		"rssi=%d capacity=%u priority=%u)",
 		(unsigned int)packet->sequence,
 		(unsigned int)ADDRESS_NETWORK(packet->source_id),
 		(unsigned int)ADDRESS_NODE(packet->source_id),
 		(unsigned int)ADDRESS_NETWORK(packet->parent_id),
 		(unsigned int)ADDRESS_NODE(packet->parent_id),
 		(unsigned int)packet->hop_count,
-		(int)frame->rssi_dbm
+		(int)frame->rssi_dbm,
+		(unsigned int)body.capacity_reached,
+		(unsigned int)body.priority
 	);
 
 	print_packet("HEARTBEAT RX", packet);
@@ -4084,7 +4747,9 @@ static void handle_heartbeat(
 		packet->source_id,
 		packet->parent_id,
 		packet->hop_count,
-		frame->rssi_dbm
+		frame->rssi_dbm,
+		body.capacity_reached,
+		body.priority
 	);
 
 	if (!selection_window_active) {
@@ -4115,6 +4780,9 @@ static void handle_heartbeat(
  * and transmits JOIN_RESPONSE. Duplicate requests with the same
  * join nonce retransmit the original assignment — never a second
  * address (nonce distinguishes concurrent 0xFFFE joiners).
+ *
+ * Cluster heads allocate N:1..N:253 into their child network when
+ * under CLUSTER_HEAD_MAX_DIRECT_CHILDREN.
  *
  * Registered members (Test 9): when nominated as parent, start a
  * NETID_REQUEST so the root can grant a child cluster.
@@ -4199,7 +4867,8 @@ static void handle_join_request(
 	if (root_network_at_capacity()) {
 		LOG_WRN(
 			"JOIN_REQUEST ignored: root network at capacity "
-			"(%u ACTIVE+PENDING); use member NETID / cluster path",
+			"(%u ACTIVE+PENDING); HEARTBEAT still advertises "
+			"capacity_reached=1; use member NETID / cluster path",
 			(unsigned int)ROOT_MAX_DIRECT_CHILDREN
 		);
 		return;
@@ -4248,18 +4917,110 @@ static void handle_join_request(
 #elif NODE_ROLE == ROLE_JOINING
 	uint16_t join_nonce = (uint16_t)packet->value;
 
-	if ((current_state != NODE_REGISTERED) ||
-	    !node_can_send_data() ||
-	    is_cluster_head) {
+	if ((current_state != NODE_REGISTERED) || !node_can_send_data()) {
 		LOG_INF(
-			"JOIN_REQUEST ignored (state=%s cluster_head=%d; "
-			"only ACTIVE non-cluster members sponsor NETID)",
-			node_state_name(current_state),
-			(int)is_cluster_head
+			"JOIN_REQUEST ignored (state=%s; need ACTIVE REGISTERED)",
+			node_state_name(current_state)
 		);
 		return;
 	}
 
+	if (join_nonce == 0) {
+		LOG_WRN("JOIN_REQUEST rejected: join nonce is zero");
+		return;
+	}
+
+	/*
+	 * Cluster head: allocate into this child network (N:1..N:253).
+	 */
+	if (is_cluster_head) {
+		struct ch_address_record *ch_record = NULL;
+		uint8_t parent_hop;
+		uint8_t child_hop;
+		int idx;
+		int ret;
+
+		if (!ch_address_table_parent_ok(packet->parent_id)) {
+			LOG_WRN(
+				"JOIN_REQUEST rejected: parent %u:%u not CH/active",
+				(unsigned int)ADDRESS_NETWORK(packet->parent_id),
+				(unsigned int)ADDRESS_NODE(packet->parent_id)
+			);
+			return;
+		}
+
+		idx = ch_address_table_find_by_nonce(join_nonce);
+		if (idx >= 0) {
+			ch_record = &ch_address_table[idx];
+			ch_record->request_sequence = packet->sequence;
+			ch_record->requester_mac = frame->mac_source;
+
+			if (ch_record->pending) {
+				ch_record->pending_deadline_ms =
+					k_uptime_get() +
+					(JOIN_ACK_PENDING_TIMEOUT_SECONDS *
+					 1000);
+			}
+
+			LOG_INF(
+				"CH duplicate JOIN_REQUEST nonce=%u; "
+				"retransmit %u:%u",
+				(unsigned int)join_nonce,
+				(unsigned int)ADDRESS_NETWORK(
+					ch_record->address),
+				(unsigned int)ADDRESS_NODE(ch_record->address)
+			);
+
+			(void)ch_send_join_response_for_record(
+				ch_record,
+				packet->sequence,
+				mac_dest_for_unassigned_peer(frame->mac_source)
+			);
+			return;
+		}
+
+		if (ch_network_at_capacity()) {
+			LOG_WRN(
+				"JOIN_REQUEST ignored: cluster head at capacity "
+				"(%u ACTIVE+PENDING); HEARTBEAT capacity_reached=1",
+				(unsigned int)CLUSTER_HEAD_MAX_DIRECT_CHILDREN
+			);
+			return;
+		}
+
+		parent_hop = ch_address_table_parent_hop(packet->parent_id);
+		if (parent_hop == HOP_COUNT_UNKNOWN) {
+			LOG_WRN("JOIN_REQUEST rejected: CH parent hop unknown");
+			return;
+		}
+
+		child_hop = (uint8_t)(parent_hop + 1U);
+
+		ret = ch_address_table_allocate(
+			packet->parent_id,
+			child_hop,
+			packet->sequence,
+			join_nonce,
+			frame->mac_source,
+			&ch_record
+		);
+		if (ret) {
+			LOG_ERR(
+				"CH JOIN_REQUEST failed: cannot allocate (%d)",
+				ret
+			);
+			return;
+		}
+
+		(void)ch_send_join_response_for_record(
+			ch_record,
+			packet->sequence,
+			mac_dest_for_unassigned_peer(frame->mac_source)
+		);
+		return;
+	}
+
+	/* Ordinary member / router: sponsor a new child network via NETID. */
 	if (packet->parent_id != local_address) {
 		LOG_INF(
 			"JOIN_REQUEST ignored (parent=%u:%u local=%u:%u)",
@@ -4268,11 +5029,6 @@ static void handle_join_request(
 			(unsigned int)ADDRESS_NETWORK(local_address),
 			(unsigned int)ADDRESS_NODE(local_address)
 		);
-		return;
-	}
-
-	if (join_nonce == 0) {
-		LOG_WRN("JOIN_REQUEST rejected: join nonce is zero");
 		return;
 	}
 
@@ -4418,12 +5174,14 @@ static void handle_join_response(
 
 	if (address_is_cluster_head_addr(packet->assigned_id)) {
 		is_cluster_head = true;
+		ch_address_table_clear();
 		LOG_INF(
 			"Node initiating JOIN_REQUEST assigned network %u "
-			"and becomes CLUSTER HEAD (%u:%u)",
+			"and becomes CLUSTER HEAD (%u:%u); child capacity=%u",
 			(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
 			(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
-			(unsigned int)ADDRESS_NODE(packet->assigned_id)
+			(unsigned int)ADDRESS_NODE(packet->assigned_id),
+			(unsigned int)CLUSTER_HEAD_MAX_DIRECT_CHILDREN
 		);
 	}
 
@@ -4531,6 +5289,7 @@ static void handle_join_acknowledge(
 		address_table[idx].requester_mac = frame->mac_source;
 		address_table[idx].parent = packet->parent_id;
 		address_table[idx].hop_count = packet->hop_count;
+		address_table[idx].last_seen_ms = k_uptime_get();
 
 		if (already_active) {
 			LOG_INF(
@@ -4543,7 +5302,8 @@ static void handle_join_acknowledge(
 			);
 		} else {
 			LOG_INF(
-				"Address %u:%u marked ACTIVE (parent=%u:%u hop=%u)",
+				"Address %u:%u marked ACTIVE (parent=%u:%u hop=%u, "
+				"lease=%u s)",
 				(unsigned int)ADDRESS_NETWORK(
 					address_table[idx].address),
 				(unsigned int)ADDRESS_NODE(
@@ -4552,7 +5312,8 @@ static void handle_join_acknowledge(
 					address_table[idx].parent),
 				(unsigned int)ADDRESS_NODE(
 					address_table[idx].parent),
-				(unsigned int)address_table[idx].hop_count
+				(unsigned int)address_table[idx].hop_count,
+				(unsigned int)ACTIVE_LEASE_TIMEOUT_SECONDS
 			);
 		}
 
@@ -4564,8 +5325,8 @@ static void handle_join_acknowledge(
 		if (root_network_at_capacity()) {
 			LOG_WRN(
 				"Root network at capacity (%u ACTIVE+PENDING); "
-				"suppressing HEARTBEAT and new JOIN allocations "
-				"(Test 9 cluster path)",
+				"HEARTBEAT capacity_reached=1; new JOIN "
+				"allocations blocked (Test 9 cluster path)",
 				(unsigned int)ROOT_MAX_DIRECT_CHILDREN
 			);
 		}
@@ -4604,6 +5365,7 @@ static void handle_join_acknowledge(
 	netid_table[idx].joiner_mac = frame->mac_source;
 	netid_table[idx].router_address = packet->parent_id;
 	netid_table[idx].hop_count = packet->hop_count;
+	netid_table[idx].last_seen_ms = k_uptime_get();
 
 	if (already_active) {
 		LOG_INF(
@@ -4616,7 +5378,8 @@ static void handle_join_acknowledge(
 		);
 	} else {
 		LOG_INF(
-			"Cluster head %u:%u marked ACTIVE (router=%u:%u hop=%u)",
+			"Cluster head %u:%u marked ACTIVE (router=%u:%u hop=%u, "
+			"lease=%u s)",
 			(unsigned int)ADDRESS_NETWORK(
 				netid_table[idx].cluster_head),
 			(unsigned int)ADDRESS_NODE(
@@ -4625,7 +5388,8 @@ static void handle_join_acknowledge(
 				netid_table[idx].router_address),
 			(unsigned int)ADDRESS_NODE(
 				netid_table[idx].router_address),
-			(unsigned int)netid_table[idx].hop_count
+			(unsigned int)netid_table[idx].hop_count,
+			(unsigned int)ACTIVE_LEASE_TIMEOUT_SECONDS
 		);
 	}
 
@@ -4633,9 +5397,96 @@ static void handle_join_acknowledge(
 		&netid_table[idx],
 		packet->sequence
 	);
+#elif NODE_ROLE == ROLE_JOINING
+	/*
+	 * Cluster head activates N:1..N:253 children it allocated.
+	 */
+	int idx;
+	bool already_active;
+	uint16_t ack_nonce = (uint16_t)packet->value;
+
+	if (!is_cluster_head || (current_state != NODE_REGISTERED)) {
+		LOG_INF(
+			"JOIN_ACKNOWLEDGE ignored (cluster_head=%d state=%s)",
+			(int)is_cluster_head,
+			node_state_name(current_state)
+		);
+		return;
+	}
+
+	idx = ch_address_table_find_by_assigned(packet->assigned_id);
+	if (idx < 0) {
+		LOG_WRN(
+			"CH JOIN_ACKNOWLEDGE for unknown address %u:%u",
+			(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
+			(unsigned int)ADDRESS_NODE(packet->assigned_id)
+		);
+		return;
+	}
+
+	if (ch_address_table[idx].join_nonce != ack_nonce) {
+		LOG_WRN(
+			"CH JOIN_ACKNOWLEDGE for %u:%u nonce=%u ignored "
+			"(expected nonce=%u)",
+			(unsigned int)ADDRESS_NETWORK(packet->assigned_id),
+			(unsigned int)ADDRESS_NODE(packet->assigned_id),
+			(unsigned int)ack_nonce,
+			(unsigned int)ch_address_table[idx].join_nonce
+		);
+		return;
+	}
+
+	already_active = ch_address_table[idx].active &&
+			 !ch_address_table[idx].pending;
+
+	ch_address_table[idx].pending = false;
+	ch_address_table[idx].active = true;
+	ch_address_table[idx].requester_mac = frame->mac_source;
+	ch_address_table[idx].parent = packet->parent_id;
+	ch_address_table[idx].hop_count = packet->hop_count;
+	ch_address_table[idx].last_seen_ms = k_uptime_get();
+
+	if (already_active) {
+		LOG_INF(
+			"CH duplicate JOIN_ACKNOWLEDGE for ACTIVE %u:%u; "
+			"retransmit JOIN_ACTIVE_CONFIRM",
+			(unsigned int)ADDRESS_NETWORK(
+				ch_address_table[idx].address),
+			(unsigned int)ADDRESS_NODE(
+				ch_address_table[idx].address)
+		);
+	} else {
+		LOG_INF(
+			"CH address %u:%u marked ACTIVE (parent=%u:%u hop=%u, "
+			"lease=%u s)",
+			(unsigned int)ADDRESS_NETWORK(
+				ch_address_table[idx].address),
+			(unsigned int)ADDRESS_NODE(
+				ch_address_table[idx].address),
+			(unsigned int)ADDRESS_NETWORK(
+				ch_address_table[idx].parent),
+			(unsigned int)ADDRESS_NODE(
+				ch_address_table[idx].parent),
+			(unsigned int)ch_address_table[idx].hop_count,
+			(unsigned int)ACTIVE_LEASE_TIMEOUT_SECONDS
+		);
+	}
+
+	(void)ch_send_join_active_confirm(
+		&ch_address_table[idx],
+		packet->sequence
+	);
+
+	if (ch_network_at_capacity()) {
+		LOG_WRN(
+			"Cluster head at capacity (%u ACTIVE+PENDING); "
+			"HEARTBEAT capacity_reached=1",
+			(unsigned int)CLUSTER_HEAD_MAX_DIRECT_CHILDREN
+		);
+	}
 #else
 	ARG_UNUSED(frame);
-	LOG_INF("JOIN_ACKNOWLEDGE ignored (not root)");
+	LOG_INF("JOIN_ACKNOWLEDGE ignored (unsupported role)");
 #endif
 }
 
@@ -4775,6 +5626,11 @@ static void handle_data(
 			(unsigned int)ADDRESS_NODE(local_address)
 		);
 		return;
+	}
+
+	/* Cluster head refreshes child leases on forwarded DATA. */
+	if (is_cluster_head) {
+		ch_touch_member_lease(packet->source_id);
 	}
 
 	(void)forward_data_to_parent(packet);
@@ -5131,7 +5987,7 @@ static void process_frame(const struct received_frame *frame)
  *
  * PROBING: broadcast PROBE, collect HEARTBEATs, select parent.
  * WAITING_FOR_JOIN_RESPONSE: JOIN_REQUEST / timeout / retry.
- * REGISTERED: JOIN_ACK confirm retries until ACTIVE; then 1 Hz
+ * REGISTERED: JOIN_ACK confirm retries until ACTIVE; then 4 s
  *             DATA toward parent + forward child DATA; also
  *             answers probes as a registered node.
  * ========================================================= */
@@ -5245,6 +6101,10 @@ static void run_probe_sender(void)
 	k_timer_start(&probe_timer, K_SECONDS(probe_k_seconds), K_NO_WAIT);
 
 	while (1) {
+		if (is_cluster_head) {
+			ch_address_table_check_timeouts();
+		}
+
 		ret = k_msgq_get(
 			&receive_queue,
 			&frame,
